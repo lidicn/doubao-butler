@@ -82,11 +82,16 @@ class _Devices:
 
 
 class _HA:
-    """`states`：entity → callable(clock) → HA 状态字典；缺省视作读不到（None）。"""
+    """`states`：entity → callable(clock) → HA 状态字典；缺省视作读不到（None）。
 
-    def __init__(self, clock, states=None):
+    `progress`：小爱云端播放进度桩（aid → callable(clock) → (pos_ms, dur_ms, status)）；
+    给了它且 settings 里带齐小爱直连令牌时才走云端腿（真实环境同形）。
+    """
+
+    def __init__(self, clock, states=None, progress=None):
         self.clock = clock
         self.states = states or {}
+        self.progress = progress or {}
         self.calls = []
 
     async def get_state(self, entity_id):
@@ -94,9 +99,26 @@ class _HA:
         fn = self.states.get(entity_id)
         return fn(self.clock) if fn else None
 
+    async def get_xiaoai_id(self, entity_id):
+        self.calls.append({"kind": "get_xiaoai_id", "entity": entity_id})
+        return "aid_x" if self.progress else None
+
+    async def xiaomi_play_progress(self, device_id):
+        self.calls.append({"kind": "xiaomi_play_progress", "aid": device_id, "t": self.clock.now()})
+        fn = self.progress.get(device_id)
+        return fn(self.clock) if fn else (0, 0, None)
+
     async def tts_play_url(self, url, entity_id):
         self.calls.append({"kind": "tts_play_url", "url": url, "entity": entity_id, "t": self.clock.now()})
         return "ok"
+
+    async def play_xiaomi_url_once(self, device_id, url, method="url"):
+        self.calls.append({"kind": "play_xiaomi_url_once", "aid": device_id, "url": url,
+                           "method": method, "t": self.clock.now()})
+        return {"code": 0}
+
+    def schedule_xiaomi_stop(self, device_id, audio_secs):
+        self.calls.append({"kind": "schedule_xiaomi_stop", "aid": device_id, "secs": audio_secs})
 
     async def schedule_media_stop(self, entity_id, audio_secs):
         self.calls.append({"kind": "schedule_media_stop", "entity": entity_id})
@@ -123,9 +145,26 @@ def _playing_until(clock, end_rel: float, dur: float = 30.0, *, advance_pos: boo
     return fn
 
 
-def _settings_ns(tts_dir=""):
-    return types.SimpleNamespace(tts_dir=tts_dir, base_url="http://127.0.0.1:8095",
-                                 xiaomi_service_token="", xiaomi_user_id="")
+def _settings_ns(tts_dir="", **over):
+    d = {"tts_dir": tts_dir, "base_url": "http://127.0.0.1:8095",
+         "xiaomi_service_token": "", "xiaomi_user_id": ""}
+    d.update(over)
+    return types.SimpleNamespace(**d)
+
+
+def _xiaomi_progress(clock, playing_end_rel: float, dur_ms: float = 6000.0):
+    """模拟云端播放器：先 idle/读不到，再 playing（pos 前进），playing_end 之后 status=2。"""
+
+    def fn(c):
+        rel = c.now() - clock.t0
+        if rel < 1.0:
+            return (0, 0, None)          # 还没开始播：真实环境就是这样
+        pos = min(rel * 1000.0, dur_ms)
+        if rel < playing_end_rel:
+            return (int(pos), int(dur_ms), 1)
+        return (int(dur_ms), int(dur_ms), 2)
+
+    return fn
 
 
 class _Base(unittest.IsolatedAsyncioTestCase):
@@ -156,6 +195,11 @@ class _Base(unittest.IsolatedAsyncioTestCase):
     def _t(self, kind):
         rows = [c for c in self.ha.calls if c["kind"] == kind]
         return [c["t"] - self.clock.t0 for c in rows]
+
+    def _ding_times(self):
+        """叮的播放时刻（两条腿都算：HA media_player 或小爱云端直连）。"""
+        kinds = ("tts_play_url", "play_xiaomi_url_once")
+        return [c["t"] - self.clock.t0 for c in self.ha.calls if c["kind"] in kinds]
 
     def _press_t(self):
         rows = [c for c in self.ha.calls
@@ -205,16 +249,33 @@ class E1_提前性(_Base):
         self.assertLessEqual(ding, 3.0 - 0.5 + PROMPT_POLL_S + 0.21, f"没按位置判据提前：{ding:.2f}s")
 
 
-class E2_floor(_Base):
+class E2_floor与假完成(_Base):
     async def test_e2_idle_before_floor_must_not_fire_early(self):
-        """声音还没起来就读到 idle（陈旧空态）⇒ 不得在 floor 之前放音。"""
+        """起始即 idle（陈旧空态）⇒ 不得在 floor 之前放音；没证据说播完就一直等到 cap。"""
         self.ha.states = {"media_player.xiao_zw_play_control": _playing_until(self.clock, 0.0)}
         with self.assertLogs("butler.bus.af_ask", level="INFO") as cm:
             await self.mgr._arm_wake(self._ask(), self._spoken("xiao_zw"))
         ding = self._t("tts_play_url")[0]
         self.assertGreaterEqual(ding, PROMPT_IDLE_FLOOR_S, f"floor 失效：{ding:.2f}s 就放音")
-        self.assertLessEqual(ding, PROMPT_IDLE_FLOOR_S + PROMPT_POLL_S + 0.01, f"floor 后拖太久：{ding:.2f}s")
-        self.assertTrue(any("AF_ASK_WAKE_WAIT_COMPLETE" in ln for ln in cm.output), cm.output)
+        self.assertAlmostEqual(ding, CAP_SPEAK_EST + 1.5, places=2,
+                               msg=f"没见到播放却提前放音（假完成）：{ding:.2f}s")
+        joined = " ".join(cm.output)
+        self.assertTrue(any("AF_ASK_WAKE_WAIT_FALLBACK" in ln and "上限" in ln for ln in cm.output), cm.output)
+        self.assertNotIn("AF_ASK_WAKE_WAIT_COMPLETE", joined)
+
+    async def test_e2b_production_shape_stop_without_position_is_not_finished(self):
+        """2026-12-07 现场形状回归：HA 报 `state=Stop` 且 pos/dur 为 None ⇒ **绝不算播完**。
+
+        上一版就是在这里 1.0s 后判「播完」，用「叮」REPLACE_ALL 打断 5.71s 的问句。
+        """
+        self.ha.states = {"media_player.xiao_zw_play_control":
+                          lambda c: {"state": "Stop", "attributes": {}}}
+        with self.assertLogs("butler.bus.af_ask", level="INFO") as cm:
+            await self.mgr._arm_wake(self._ask(), self._spoken("xiao_zw"))
+        ding = self._t("tts_play_url")[0]
+        self.assertGreater(ding, 2.0, f"还是 1 秒就放音＝残句必被打断：{ding:.2f}s")
+        self.assertAlmostEqual(ding, CAP_SPEAK_EST + 1.5, places=2, msg=f"应等到 cap：{ding:.2f}s")
+        self.assertNotIn("AF_ASK_WAKE_WAIT_COMPLETE", " ".join(cm.output))
 
 
 class E3_cap(_Base):
@@ -252,7 +313,7 @@ class E4_回退等价(_Base):
             await self.mgr._arm_wake(self._ask(), self._spoken("xiao_zw"))
         ding = self._t("tts_play_url")[0]
         self.assertAlmostEqual(ding, CAP_SPEAK_EST + 1.5, places=2, msg=f"回退等待不等价：{ding:.2f}s")
-        self.assertTrue(any("AF_ASK_WAKE_WAIT_FALLBACK" in ln and "get_state" in ln for ln in cm.output), cm.output)
+        self.assertTrue(any("AF_ASK_WAKE_WAIT_FALLBACK" in ln and "播放进度" in ln for ln in cm.output), cm.output)
 
 
 class E5_顺序不变(_Base):
@@ -285,6 +346,33 @@ class E6_多设备取最后播完(_Base):
         self.assertTrue(any("AF_ASK_WAKE_WAIT_COMPLETE" in ln for ln in cm.output), cm.output)
 
 
+class E8_云端播放进度优先(_Base):
+    async def test_e8_xiaomi_progress_drives_completion(self):
+        """HA 报 `Stop`（上一版就在这里假完成），云端进度显示 3.0s 才停 ⇒ 叮必须等云端。"""
+        self.ha.states = {"media_player.xiao_zw_play_control":
+                          lambda c: {"state": "Stop", "attributes": {}}}
+        self.ha.progress = {"aid_x": _xiaomi_progress(self.clock, 3.0)}
+        af_ask._settings = lambda: _settings_ns(self.tmp.name, xiaomi_service_token="S",
+                                               xiaomi_user_id="U")
+        with self.assertLogs("butler.bus.af_ask", level="INFO") as cm:
+            await self.mgr._arm_wake(self._ask(), self._spoken("xiao_zw"))
+        ding = min(self._ding_times())
+        self.assertGreaterEqual(ding, 3.0, f"云端还在播就放音：{ding:.2f}s")
+        self.assertLessEqual(ding, 3.0 + PROMPT_POLL_S + 0.25, f"云端停了还拖：{ding:.2f}s")
+        self.assertLess(ding, 5.0, "退回了盲等（≈5.0s）")
+        self.assertIn("'source': 'xiaomi'", " ".join(cm.output), "读数没标云端来源")
+
+    async def test_e9_position_rule_ends_at_dur_minus_eps(self):
+        """`pos >= dur − 500ms` 即算播完（与停播腿同口径），⛔ 干等 status 变 2。"""
+        self.ha.progress = {"aid_x": _xiaomi_progress(self.clock, 99.0, dur_ms=6000.0)}
+        af_ask._settings = lambda: _settings_ns(self.tmp.name, xiaomi_service_token="S",
+                                               xiaomi_user_id="U")
+        await self.mgr._arm_wake(self._ask(), self._spoken("xiao_zw"))
+        ding = min(self._ding_times())
+        self.assertGreaterEqual(ding, 5.5 - 0.01, f"没按位置判据、还没到尾巴就放音：{ding:.2f}s")
+        self.assertLessEqual(ding, 5.5 + PROMPT_POLL_S + 0.25, f"位置判据没生效：{ding:.2f}s")
+
+
 class E7_留痕不混用(_Base):
     async def test_e7_wait_markers_distinct_from_ding_markers(self):
         """等待留痕⛔ 与 `WAKE_DING_PLAYED`/`WAKE_UNSUPPORTED` 混用。"""
@@ -298,6 +386,44 @@ class E7_留痕不混用(_Base):
             if "AF_ASK_WAKE_WAIT_" in ln:
                 self.assertNotIn("AF_ASK_WAKE_DING_PLAYED", ln)
                 self.assertNotIn("AF_ASK_WAKE_UNSUPPORTED", ln)
+
+
+class E10_现场复现(_Base):
+    """2026-12-07 主卧真触发复现：25 字问句 / 5.71s 音频，叮⛔ 早于尾巴。"""
+
+    async def test_e10_25char_prompt_is_not_cut_by_ding(self):
+        prompt = "昨天主卧净化器开了11 小时 21 分，要打开主卧室净化器吗？"
+        self.assertGreaterEqual(len(prompt), 20, "现场是约 25 字的带时长问句")
+        cap = len(prompt) * 0.32 + 1.5
+        self.mgr._speak_secs = lambda p, dialog=None: len(p) * 0.32   # 生产口径
+        self.ha.progress = {"aid_x": _xiaomi_progress(self.clock, 5.71, dur_ms=5710.0)}
+        af_ask._settings = lambda: _settings_ns(self.tmp.name, xiaomi_service_token="S",
+                                               xiaomi_user_id="U")
+        with self.assertLogs("butler.bus.af_ask", level="INFO") as cm:
+            ask = self._ask()
+            ask.prompt = prompt          # 用现场那条 25 字问句算 cap（⛔ 用默认短句）
+            await self.mgr._arm_wake(ask, self._spoken("xiao_zw"))
+        ding = min(self._ding_times())
+        self.assertGreater(ding, 2.0, f"1 秒就插叮＝残句必被打断（现场 1.07s）：{ding:.2f}s")
+        self.assertGreaterEqual(ding, 5.71 - 0.5 - 0.01, f"音频没播完就插叮：{ding:.2f}s")
+        self.assertLess(ding, cap, f"退化成盲等（cap={cap:.1f}s）：{ding:.2f}s")
+        self.assertIn("AF_ASK_WAKE_WAIT_COMPLETE", " ".join(cm.output))
+
+    async def test_e10b_long_prompt_warned_but_not_truncated(self):
+        """长问句：超提醒阈值点名 `AF_ASK_PROMPT_LONG`，文本原样下发（⛔ 悄悄截断）。"""
+        prompt = "主卧室" * 27          # 81 字 > 提醒阈值 60
+        with self.assertLogs("butler.bus.af_ask", level="WARNING") as cm:
+            ask = self.mgr._validate({"ask_id": "a_long", "room": "主卧室", "prompt": prompt,
+                                      "timeout_remaining": 60})
+        self.assertIsNotNone(ask)
+        self.assertEqual(ask.prompt, prompt, "提醒阈值⛔ 当截断阈值")
+        self.assertTrue(any("AF_ASK_PROMPT_LONG" in ln for ln in cm.output), cm.output)
+
+    def test_e10c_hard_cap_is_max_prompt_len(self):
+        """真正的硬上限只有 `MAX_PROMPT_LEN=500`（超长按它截断，属既有行为）。"""
+        ask = self.mgr._validate({"ask_id": "a_max", "room": "主卧室",
+                                  "prompt": "长" * 520, "timeout_remaining": 300})
+        self.assertEqual(len(ask.prompt), af_ask.MAX_PROMPT_LEN)
 
 
 if __name__ == "__main__":

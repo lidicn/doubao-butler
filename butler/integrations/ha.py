@@ -504,6 +504,16 @@ class HAClient:
         except Exception:
             return 0, 0, None
 
+    async def xiaomi_play_progress(self, device_id: str):
+        """公开读数：小爱云端播放进度 `(position_ms, duration_ms, status)`（1=播, 2=停）。
+
+        2026-12-07：`af_ask` 的「问句播完」判定要的是**设备真实播放态**——HA `media_player`
+        的 state 在下发后仍是 `Stop`/`paused` 且 `media_position/media_duration` 为 None，
+        拿它判「播完」会把「还没开始播」当「已播完」。这条读的是云端播放器自己的进度。
+        空闲/刚下发时通常返回 `(0, 0, None)`（⛔ 当「播完」，调用方须先见过播放）。
+        """
+        return await self._xiaomi_play_status(device_id)
+
     async def _xiaomi_stop_playback(self, device_id: str) -> dict:
         """player_play_operation stop：X08A 真正有效的停止通道（实测即时生效）。
 

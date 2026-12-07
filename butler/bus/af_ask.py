@@ -35,6 +35,9 @@ SEEN_TTL_S = 3600.0
 MAX_PROMPT_LEN = 500
 #: 回答原话长度上限（超过这个长度不可能是 MVP 的「要/不要」）
 MAX_ANSWER_LEN = 20
+#: 长问句提醒阈值（字）。超过就点名 `AF_ASK_PROMPT_LONG`（不截断、不改文本）：
+#: 询问句每字≈0.32s，60 字≈19s 音频，加上聆听窗会把 `timeout_remaining` 吃掉大半。
+LONG_PROMPT_WARN_LEN = 60
 
 #: 唤醒提示音时长（秒）：`startup_assets.FFMPEG_ARGV` 里 `sine=...:duration=0.6` 钉死。
 WAKE_DING_DURATION_S = 0.6
@@ -48,8 +51,9 @@ WAKE_DING_STOP_REPORT_S = WAKE_DING_DURATION_S + 0.8
 PROMPT_IDLE_FLOOR_S = 1.0
 #: 问句播完探测：轮询间隔（与 `ha.schedule_media_stop` 同口径）。
 PROMPT_POLL_S = 0.2
-#: 问句播完探测：位置判据的 ε（对齐 `ha.py` 的 `pos >= dur - 0.5`）。
-PROMPT_END_EPS_S = 0.5
+#: 问句播完探测：位置判据的 ε（毫秒，对齐 `ha.py` 停播腿的 `pos >= dur - 800ms`／
+#: `schedule_media_stop` 的 `dur - 0.5s`；取 500ms）。
+PROMPT_END_EPS_MS = 500.0
 
 
 def _settings():
@@ -146,6 +150,12 @@ class AfAskManager:
                            ask_id, payload.get("timeout_remaining"))
             return None
         deadline = self._clock() + min(timeout, MAX_WAIT_S)
+        # 2026-12-07 长文本能力：⛔ 不截断、⛔ 不拆分段（MVP 一条问句＝一段音频）；
+        # 超过提醒阈值只点名，文本原样下发（`MAX_PROMPT_LEN` 才是硬截断上界）。
+        if len(prompt) > LONG_PROMPT_WARN_LEN:
+            logger.warning("AF_ASK_PROMPT_LONG ask=%s 字数=%d 估时=%.1fs 上限=%d字"
+                           "（超长请 AF 精简问句或拆成多条 ask；本条照原样播，未截断）",
+                           ask_id, len(prompt), max(2.0, len(prompt) * 0.32), MAX_PROMPT_LEN)
         return _Ask(ask_id=ask_id, room=room, room_key=self._room_key(room),
                     prompt=prompt[:MAX_PROMPT_LEN], deadline=deadline)
 
@@ -353,29 +363,39 @@ class AfAskManager:
         return targets
 
     async def _wait_prompt_finished(self, ask: _Ask, targets: list, cap_secs: float) -> bool:
-        """① 等问句播完（2026-11-24 方案 A：完成信号驱动）。
+        """① 等问句播完（2026-11-24 方案 A：完成信号驱动；2026-12-07 修正误判）。
 
-        旧行为＝盲等 `_speak_secs+1.5`（11 字≈5.0s），而设备侧 2.23s 就播完了（03:01:59 的
-        `stop@end pos=2129 dev_dur=2232`）⇒ 问句与「叮」之间空等约 2s。本函数轮询念题设备的
-        `media_player` 状态，确认播完即返回；`cap_secs` 是旧等待的上限（只可能更早，⛔ 更晚）。
+        旧行为＝盲等 `_speak_secs+1.5`（11 字≈5.0s），而设备侧 2.23s 就播完了 ⇒ 问句与「叮」
+        之间空等约 2s。本函数轮询**念题设备的真实播放进度**，确认播完即返回；`cap_secs` 是旧
+        等待的上限（只可能更早，⛔ 更晚）。
+
+        **2026-12-07 事故与修正（问题单 afpm-db-ask-tts-truncate-20261207）**：上一版靠 HA
+        `media_player` 的 state 判「播完」，而该实体在下发后的 1~2 秒内仍是 `Stop`/`paused`
+        且 `media_position/media_duration` 为 None ⇒ 每一轮都在 floor 后 1.0s 判「播完」，
+        把还在念的长问句用「叮」REPLACE_ALL 打断（现场 `WAIT_COMPLETE 耗时=1.07s 读数=
+        {'state': 'Stop', 'pos': None, 'dur': None}`，14 轮全是这个形状）。修正：
+        1. **必须先观察到「真的在播」**（`seen_playing`）才允许判「播完」——没播过的「停」不算；
+        2. 优先读小爱云端进度（`ha.xiaomi_play_progress`，position/duration/status；
+           停播腿用的同一条腿），只有它读不到才退回 HA state；
+        3. 判据：`pos >= dur - 0.5s`（与停播腿同口径）或「见过在播且现在不在播」。
 
         三道保险：
-        - floor：下发后 ≥ `PROMPT_IDLE_FLOOR_S` 才允许判定（防读到播放前的空/陈旧态就放音）；
-        - cap：探测持续不可用 ⇒ 最多等到 `cap_secs`（与改造前等值，不晚放）；
-        - 回退：无 `ha_player_entity`／HA 不可用／`get_state` 缺失 ⇒ 返回 False，
-          由调用方走原有固定等待（逐字等价）。
+        - floor：下发后 ≥ `PROMPT_IDLE_FLOOR_S` 才允许判定；
+        - cap：探测持续不可用／始终没见到播放 ⇒ 最多等到 `cap_secs`（与改造前等值，⛔ 早放假的「播完」）；
+        - 回退：无 `ha_player_entity`／HA 不可用／`get_state` 缺失 ⇒ 返回 False，由调用方走原有固定等待。
 
-        多设备：`all()` —— 只要还有一台在播就不算播完（先播完那台的「叮」会插进另一台的问句）。
+        多设备：`all()` —— 只要还有一台在播（或还没证据说它播完）就不算播完。
         返回 True＝本次等待已由本函数完成；False＝调用方需走固定等待。
         """
         ha = getattr(self.rt, "ha", None)
         entities = [getattr(dev, "ha_player_entity", "") or "" for dev, _w in targets]
         entities = [e for e in entities if e]
-        probe = getattr(ha, "get_state", None) if ha is not None else None
-        if not entities or not callable(probe):
+        has_probe = (callable(getattr(ha, "xiaomi_play_progress", None)) if ha is not None else False) \
+            or (callable(getattr(ha, "get_state", None)) if ha is not None else False)
+        if not entities or not has_probe:
             logger.info("AF_ASK_WAKE_WAIT_FALLBACK ask=%s 原因=%s，回退固定等待 %.2fs",
                         ask.ask_id,
-                        "无可用播放实体" if not entities else "HA get_state 不可用",
+                        "无可用播放实体" if not entities else "HA 播放进度不可用",
                         cap_secs)
             return False
 
@@ -383,6 +403,8 @@ class AfAskManager:
         deadline = started + max(0.0, cap_secs)
         floor_until = started + PROMPT_IDLE_FLOOR_S
         polls = 0
+        seen_playing = [False] * len(targets)
+        aid_cache: dict = {}
         last = {"state": "?", "pos": None, "dur": None}
         while True:
             now = self._clock()
@@ -394,50 +416,104 @@ class AfAskManager:
             polls += 1
             if self._clock() <= floor_until:      # floor：这段时间内⛔ 判定
                 continue
-            states = []
-            for ent in entities:
+            progs = []
+            for idx, (dev, _wake) in enumerate(targets):
                 try:
-                    st = await probe(ent)
+                    prog = await self._probe_prompt_progress(dev, aid_cache)
                 except Exception as e:            # ⛔ 让一只设备的读失败打断整条唤醒腿
-                    logger.info("AF_ASK_WAKE_WAIT_PROBE_FAILED ask=%s entity=%s err=%s",
-                                ask.ask_id, ent, e)
-                    st = None
-                if isinstance(st, dict):
-                    states.append(st)
-            if len(states) != len(entities):
+                    logger.info("AF_ASK_WAKE_WAIT_PROBE_FAILED ask=%s device=%s err=%s",
+                                ask.ask_id, getattr(dev, "id", ""), e)
+                    prog = None
+                if prog and prog.get("playing"):
+                    seen_playing[idx] = True
+                progs.append((prog, seen_playing[idx]))
+            readable = [p for p, _s in progs if p is not None]
+            if len(readable) != len(targets):
                 last = {"state": "<不可读>", "pos": None, "dur": None}
                 continue
-            last = self._prompt_progress(states)
-            if all(self._prompt_finished(st) for st in states):
+            last = self._prompt_progress(readable)
+            if all(self._progress_finished(p, s) for p, s in progs):
                 logger.info("AF_ASK_WAKE_WAIT_COMPLETE ask=%s 耗时=%.2fs poll=%d 读数=%s",
                             ask.ask_id, self._clock() - started, polls, last)
                 return True
 
-    @staticmethod
-    def _prompt_finished(state: dict) -> bool:
-        """单台设备的「问句播完」判定：state≠playing，或 pos ≥ dur-ε（对齐现有停播口径）。"""
-        cur = str((state or {}).get("state") or "")
-        if not cur:
-            return False
-        if cur != "playing":
-            return True
-        attrs = (state or {}).get("attributes") or {}
+    async def _probe_prompt_progress(self, dev, aid_cache: dict) -> dict | None:
+        """读一台设备的播放进度。
+
+        返回 `{source, playing, pos, dur, state}`（pos/dur 单位 ms）；读不到返回 None。
+        ⛔ 把「读不到」当「播完」——那正是 2026-12-07 截断事故的成因。
+        先读小爱云端（真实播放器进度），读不到再退 HA `media_player` 状态。
+        """
+        ha = getattr(self.rt, "ha", None)
+        if ha is None:
+            return None
+        entity = getattr(dev, "ha_player_entity", "") or ""
+        probe_x = getattr(ha, "xiaomi_play_progress", None)
+        if callable(probe_x) and entity and self._xiaomi_direct_ready():
+            aid = aid_cache.get(dev.id)
+            if aid is None:
+                try:
+                    aid = await ha.get_xiaoai_id(entity)
+                except Exception:
+                    aid = ""
+                aid_cache[dev.id] = aid or ""
+            if aid:
+                try:
+                    pos, dur, status = await probe_x(aid)
+                except Exception:
+                    pos, dur, status = 0, 0, None
+                if status is not None or (dur or 0) > 0 or (pos or 0) > 0:
+                    return {"source": "xiaomi", "playing": status == 1,
+                            "pos": pos or 0, "dur": dur or 0, "state": status}
+        if not entity or not callable(getattr(ha, "get_state", None)):
+            return None
+        try:
+            st = await ha.get_state(entity)
+        except Exception:
+            return None
+        if not isinstance(st, dict) or not st.get("state"):
+            return None
+        attrs = st.get("attributes") or {}
         # DB138/DB139：载荷取数一律走 `soft_num`（不可解按默认 0 走并留痕），⛔ 裸 float() 铸形。
-        pos = soft_num(attrs.get("media_position"), "media_position", default=0.0, integer=False)
-        dur = soft_num(attrs.get("media_duration"), "media_duration", default=0.0, integer=False)
-        if pos is None or dur is None:
+        pos = soft_num(attrs.get("media_position"), "media_position", default=0.0, integer=False) or 0.0
+        dur = soft_num(attrs.get("media_duration"), "media_duration", default=0.0, integer=False) or 0.0
+        return {"source": "ha", "playing": str(st.get("state")).lower() == "playing",
+                "pos": pos * 1000.0, "dur": dur * 1000.0, "state": st.get("state")}
+
+    def _xiaomi_direct_ready(self) -> bool:
+        """小爱云端直连是否可用（与 `_emit_ding`/dialog 同一条腿的开关）。"""
+        try:
+            s = _settings()
+        except Exception:
             return False
-        return dur > 0 and pos >= dur - PROMPT_END_EPS_S
+        return bool(getattr(s, "xiaomi_service_token", "") and getattr(s, "xiaomi_user_id", ""))
 
     @staticmethod
-    def _prompt_progress(states: list) -> dict:
+    def _progress_finished(prog: dict, seen_playing: bool) -> bool:
+        """单台「问句播完」判定。
+
+        - 位置到尾巴：`pos >= dur - 500ms`（与停播腿同口径）；
+        - 见过在播、现在不在播 ⇒ 真播完；
+        - **从没见过在播的「停」不算播完**（播放前的 `Stop`/`paused` 是最常见的假完成）。
+        """
+        # DB138/DB139：取数走 `soft_num`（不可解按默认 0），⛔ 裸 float() 铸形。
+        pos = soft_num(prog.get("pos"), "media_position", default=0.0, integer=False) or 0.0
+        dur = soft_num(prog.get("dur"), "media_duration", default=0.0, integer=False) or 0.0
+        if dur > 0 and pos >= dur - PROMPT_END_EPS_MS:
+            return True
+        if prog.get("playing"):
+            return False
+        return bool(seen_playing)
+
+    @staticmethod
+    def _prompt_progress(progs: list) -> dict:
         """留痕用的探测读数（取第一台，附台数）。"""
-        first = states[0] if states else {}
-        attrs = (first or {}).get("attributes") or {}
-        return {"state": (first or {}).get("state"),
-                "pos": attrs.get("media_position"),
-                "dur": attrs.get("media_duration"),
-                "n": len(states)}
+        first = progs[0] if progs else {}
+        return {"source": (first or {}).get("source"),
+                "state": (first or {}).get("state"),
+                "pos": (first or {}).get("pos"),
+                "dur": (first or {}).get("dur"),
+                "n": len(progs)}
 
     async def _play_wake_ding(self, ask: _Ask, targets: list) -> None:
         """③ 对 targets 播 `wake_ding.mp3` 并等到播完；失败只点名，⛔ 阻塞按压（D3）。"""
