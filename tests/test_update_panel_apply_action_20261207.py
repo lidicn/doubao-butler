@@ -95,6 +95,12 @@ class RealPanelShape(unittest.TestCase):
         paths = {r.path for r in update_routes.routes()}
         self.assertIn("/api/system/update", paths)
 
+    def test_asset_has_cache_busting_version(self):
+        """静态件必须带 `?v=`：改了 app.js 不抬版本号时，浏览器会一直拿旧缓存（12-07 现场即如此）。"""
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        self.assertRegex(html, r'/js/app\.js\?v=\d+')
+        self.assertRegex(html, r'/css/app\.css\?v=\d+')
+
 
 class MutationGate(unittest.TestCase):
     """变异门：把前端口径改回旧形状（`!== "apply"`）⇒ 必须红。"""
