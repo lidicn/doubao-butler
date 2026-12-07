@@ -210,8 +210,32 @@ document.addEventListener("alpine:init", () => {
     },
     startUpdatePoll() {
       if (this.updTimer) { clearInterval(this.updTimer); this.updTimer = null; }
-      if (!this.upd || this.upd.decision.action !== "apply") return;
+      if (!this.canApplyUpdate()) return;
       this.updTimer = setInterval(() => this.pollUpdate(), 5000);
+    },
+    // 2026-12-07：后端 `update_gate.decide_action` 的取值是 refuse / apply_only / apply_and_restart
+    // （**没有 `apply` 这个值**）。旧码只认 `action === "apply"` ⇒ 按钮在 main 日常更新上永远是死的：
+    // 点了静默 return、连 POST 都不发（用户现场：面板显示「落后 1 笔／可快进」，点「请求更新」无反应）。
+    canApplyUpdate() {
+      const d = this.upd && this.upd.decision;
+      return !!d && d.action !== "refuse";
+    },
+    async applyUpdate() {
+      if (!this.canApplyUpdate()) {
+        this.showToast((this.upd && this.upd.decision && this.upd.decision.reason) || "现在不能更新");
+        return;
+      }
+      const action = this.upd.decision.action;
+      const r = await API.updateApply(this.upd.branch);
+      if (r && r.ok) {
+        this.showToast(action === "apply_and_restart"
+          ? "已请求（版本 tag：落码并自动重启）"
+          : "已请求（只落码；需重启容器才生效）");
+        this.pollUpdate();
+        this.startUpdatePoll();
+      } else {
+        this.showToast((r && r.error) || "请求被拒");
+      }
     },
     async pollUpdate() {
       const r = await API.updateStatus();
@@ -220,17 +244,6 @@ document.addEventListener("alpine:init", () => {
       if (["applied", "failed", "idle"].indexOf(this.updStatus.state) >= 0 && this.updTimer) {
         clearInterval(this.updTimer);
         this.updTimer = null;
-      }
-    },
-    async applyUpdate() {
-      if (!this.upd || this.upd.decision.action !== "apply") return;
-      const r = await API.updateApply(this.upd.branch);
-      if (r && r.ok) {
-        this.showToast("已请求，宿主 cron 一分钟一轮");
-        this.pollUpdate();
-        this.startUpdatePoll();
-      } else {
-        this.showToast((r && r.error) || "请求被拒");
       }
     },
     updateStateLabel(st) {

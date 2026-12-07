@@ -1805,7 +1805,7 @@
           <div class="flex flex-wrap items-center gap-2 text-sm">
             <button class="btn-ghost" @click="$store.app.loadUpdate()">检查更新</button>
             <button class="btn-amber"
-                    :disabled="!$store.app.upd || $store.app.upd.decision.action !== 'apply'"
+                    :disabled="!$store.app.canApplyUpdate()"
                     @click="$store.app.applyUpdate()">请求更新</button>
           </div>
           <div class="text-sm" x-show="$store.app.updStatus">

@@ -70,7 +70,10 @@ class ShapeRuler:
         if "decision.reason" not in html_block:
             bad.append("refusal-reason-not-rendered")
         # 4) 点下去之前就得知道⛔ 会被拒（按钮跟着 decision.action 走）
-        if "decision.action" not in html_block:
+        #    2026-12-07：按钮改成走 app.js 的 `canApplyUpdate()`（内部判 `decision.action !== "refuse"`）——
+        #    后端取值是 refuse/apply_only/apply_and_restart，旧码只认不存在的 "apply" ⇒ 日常更新按钮全死。
+        #    本格口径：按钮的 disabled 必须挂在「后端判定」上，两种写法都算（⛔ 只看字样在不在）。
+        if "decision.action" not in html_block and "canApplyUpdate" not in html_block:
             bad.append("apply-button-not-gated-on-decision")
         # 5) 轮询要有关腿（⛔ 每次进设置页多挂一个 interval）
         if "setInterval" in app_block and "clearInterval" not in app_block:
