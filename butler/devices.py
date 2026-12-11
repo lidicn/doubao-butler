@@ -285,3 +285,48 @@ class DeviceRegistry:
             self.save()
             return True
         return False
+
+# ── 2026-12-12 AF-847：外部设备引用 → 登记表设备（inbox `device` 定向播报） ──────────
+#: `find_device_by_ref` 的返回码（调用方按码拒收并原样透传给 AF，⛔ 吞码/⛔ 退化成成功）
+DEVICE_REF_OK = "ok"
+DEVICE_REF_EMPTY = "empty"
+DEVICE_REF_UNRESOLVED = "unresolved"
+DEVICE_REF_AMBIGUOUS = "ambiguous"
+
+
+def find_device_by_ref(reg, ref) -> tuple:
+    """按外部引用找到登记表里的设备，返回 `(Device | None, code)`。
+
+    匹配顺序（命中即止，纯内存、不联网）：
+      1. 内部 id 精确（`Device.id`，如 `xiao_living`）；
+      2. HA entity_id 精确（等于某设备的 `ha_player_entity` / `ha_entity` / `ha_sensor`）；
+      3. 上述三个实体的**唯一子串**（如 `a137`）——命中 ≥2 台判 `ambiguous`，⛔ 猜。
+    ⛔ 不按中文 friendly_name 匹配：生产 `data/devices.json` 没有该字段（只有 id/room/实体等），
+    要按中文名匹配得逐台现读 HA，且会随 HA 改名漂移。
+    """
+    raw = str(ref or "").strip()
+    if not raw:
+        return None, DEVICE_REF_EMPTY
+    if reg is None or not hasattr(reg, "all"):
+        return None, DEVICE_REF_UNRESOLVED
+    dev = reg.get(raw) if hasattr(reg, "get") else None
+    if dev is not None:
+        return dev, DEVICE_REF_OK
+    attrs = ("ha_player_entity", "ha_entity", "ha_sensor")
+    exact = []
+    for d in reg.all():
+        if any((getattr(d, a, "") or "") == raw for a in attrs):
+            exact.append(d)
+    if len(exact) == 1:
+        return exact[0], DEVICE_REF_OK
+    if len(exact) > 1:
+        return None, DEVICE_REF_AMBIGUOUS
+    partial = []
+    for d in reg.all():
+        if any(raw in (getattr(d, a, "") or "") for a in attrs):
+            partial.append(d)
+    if len(partial) == 1:
+        return partial[0], DEVICE_REF_OK
+    if len(partial) > 1:
+        return None, DEVICE_REF_AMBIGUOUS
+    return None, DEVICE_REF_UNRESOLVED

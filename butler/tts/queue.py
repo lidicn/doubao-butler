@@ -114,7 +114,8 @@ class TTSItem:
 
     text: str
     priority: int = PRIORITY_NORMAL
-    device_id: str | None = None
+    device_id: str | None = None       # 小爱云端 ubus id（播放腿直接吃这个）
+    device_ref: str = ""               # 2026-12-12 AF-847：登记表内部 id / entity_id（由 adapter 解析成 device_id）
     room: str = ""
     voice: str | None = None
     member: str = ""
@@ -143,7 +144,7 @@ class TTSItem:
         }
 
     def resolve_key(self) -> str | None:
-        return self.dedupe_key or self.device_id
+        return self.dedupe_key or self.device_ref or self.device_id
 
 
 @dataclass(frozen=True)
@@ -300,6 +301,7 @@ class TTSQueue:
         *,
         priority: int = PRIORITY_NORMAL,
         device_id: str | None = None,
+        device_ref: str = "",
         room: str = "",
         voice: str | None = None,
         member: str = "",
@@ -315,7 +317,8 @@ class TTSQueue:
     ) -> EnqueueResult:
         return self.enqueue_item(
             TTSItem(
-                text=text, priority=priority, device_id=device_id, room=room,
+                text=text, priority=priority, device_id=device_id, device_ref=device_ref,
+                room=room,
                 voice=voice, member=member, backend=backend, speed=speed,
                 volume=volume, whole_house=whole_house, ttl_s=ttl_s,
                 override_quiet=override_quiet, dedupe_key=dedupe_key, job_id=job_id,

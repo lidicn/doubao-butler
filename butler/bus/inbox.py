@@ -33,6 +33,12 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from butler.config import get_settings
+from butler.devices import (
+    DEVICE_REF_AMBIGUOUS,
+    DEVICE_REF_OK,
+    DEVICE_REF_UNRESOLVED,
+    find_device_by_ref,
+)
 from butler.logging_setup import get_logger
 from butler.notify.singleton import get_router as get_notify_router
 from butler.param import soft_flag, soft_num
@@ -246,6 +252,8 @@ class InboxGate:
         source = str(payload.get("source", "") or DEFAULT_SOURCE).strip()[:MAX_FIELD_LEN]
         priority = min(5, max(1, soft_num(payload.get("priority"), "priority", default=3)))
         room = str(payload.get("room", "")).strip()[:32]
+        # 2026-12-12 AF-847：定向播报设备引用（`device`，别名 `device_id`）——内部 id / HA entity_id 精确值
+        device = str(payload.get("device") or payload.get("device_id") or "").strip()[:MAX_FIELD_LEN]
 
         if channel == "speak":
             text = str(payload.get("text", "")).strip()
@@ -255,7 +263,7 @@ class InboxGate:
                 return False, f"speak.text 超长({len(text)}>{MAX_TEXT_LEN})", {}
             return True, "", {
                 "text": text, "source": source, "trace_id": trace,
-                "title": "", "priority": priority, "room": room,
+                "title": "", "priority": priority, "room": room, "device": device,
                 "override_quiet": soft_flag(payload.get("override_quiet"), "override_quiet", default=False),
             }
         if channel == "notify":
@@ -345,13 +353,37 @@ class InboxGate:
                 return OUTCOME_DROPPED, "每日预算用尽(%d/%d)" % (used, limit)
             # DCD 20261104 §2.3 硬判据：解析不到 HA area_id 的 room ⇒ rejected（⛔ 静默 accepted；
             # 空 room 不在此列——空 room 是「不按房间过滤」的既有语义，见 DeviceRegistry.resolve）
+            # 2026-12-12 AF-847：给了 `device` 就按 device 定向（device 优先于 room，与 /api/tts/speak 一致）；
+            # 定向解析失败/禁用/不可播 **一律拒收并原样点名码**，⛔ 回退 room、⛔ 静默降级。
             room_raw = (note.get("room") or "").strip()
-            if room_raw and _resolve_area_id(room_raw, self.rt) is None:
+            device_raw = (note.get("device") or "").strip()
+            target_id = ""
+            if device_raw:
+                dev, code = find_device_by_ref(getattr(self.rt, "devices", None), device_raw)
+                if code != DEVICE_REF_OK or dev is None:
+                    code_name = ("DEVICE_AMBIGUOUS" if code == DEVICE_REF_AMBIGUOUS
+                                 else "DEVICE_UNRESOLVED")
+                    logger.warning("%s %s channel=speak source=%s trace=%s ref=%r",
+                                   ADM_ERR_PAYLOAD_INVALID, code_name,
+                                   note["source"], note["trace_id"], device_raw)
+                    return OUTCOME_REJECTED, "%s(device=%s)" % (code_name, device_raw)
+                if not getattr(dev, "enabled", False):
+                    logger.warning("%s DEVICE_DISABLED channel=speak source=%s trace=%s ref=%r",
+                                   ADM_ERR_PAYLOAD_INVALID, note["source"], note["trace_id"], device_raw)
+                    return OUTCOME_REJECTED, "DEVICE_DISABLED(device=%s)" % device_raw
+                if getattr(dev, "type", "") != "xiaomi" or not getattr(dev, "ha_player_entity", ""):
+                    logger.warning("%s DEVICE_NOT_PLAYABLE channel=speak source=%s trace=%s ref=%r",
+                                   ADM_ERR_PAYLOAD_INVALID, note["source"], note["trace_id"], device_raw)
+                    return OUTCOME_REJECTED, "DEVICE_NOT_PLAYABLE(device=%s)" % device_raw
+                target_id = dev.id
+            elif room_raw and _resolve_area_id(room_raw, self.rt) is None:
                 logger.warning("%s AREA_UNRESOLVED channel=speak source=%s trace=%s room=%r",
                                ADM_ERR_PAYLOAD_INVALID, note["source"], note["trace_id"], room_raw)
                 return OUTCOME_REJECTED, "room 无法解析到 HA area_id（%s）" % room_raw
             accepted = enqueue_tts(
-                note["text"], priority=note["priority"], room=note["room"],
+                note["text"], priority=note["priority"],
+                room="" if target_id else note["room"],
+                device_ref=target_id,
                 member=note["source"], override_quiet=note["override_quiet"],
                 trace_id=note["trace_id"],
             )

@@ -65,6 +65,27 @@ class TTSManagerSpeaker:
         """
         device_id = item.device_id
 
+        # 2026-12-12 AF-847：定向播报（登记表内部 id／HA entity_id）→ 设备 → ubus id。
+        # 与下面 room 腿同一个换算（ha_player_entity → get_xiaoai_id），⛔ 另造第二条播放通道。
+        if not device_id and item.device_ref:
+            from butler.devices import find_device_by_ref
+            dev, _code = find_device_by_ref(self._registry(), item.device_ref)
+            if dev is None or not dev.enabled or not dev.ha_player_entity:
+                logger.warning("TARGET_DEVICE_UNRESOLVED ref=%s（定向播报⛔ 回退 room）", item.device_ref)
+                return False
+            if self.manager.ha is None:
+                logger.warning("TARGET_DEVICE_UNRESOLVED ref=%s（HA 未就绪）", item.device_ref)
+                return False
+            try:
+                device_id = await self.manager.ha.get_xiaoai_id(dev.ha_player_entity)
+            except Exception as e:
+                logger.warning("get_xiaoai_id failed for %s: %s", dev.ha_player_entity, e)
+                device_id = None
+            if not device_id:
+                logger.warning("TARGET_DEVICE_UNRESOLVED ref=%s entity=%s",
+                               item.device_ref, dev.ha_player_entity)
+                return False
+
         # room → ha_player_entity → xiaoai_id 解析
         if not device_id and item.room:
             player_entity = self._player_entity(item.room)
