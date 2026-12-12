@@ -55,6 +55,30 @@ PROMPT_POLL_S = 0.2
 #: `schedule_media_stop` 的 `dur - 0.5s`；取 500ms）。
 PROMPT_END_EPS_MS = 500.0
 
+# ── 2026-12-12 叮时机抖动（问题单 afpm-db-ask-ding-timing-20261212）──
+#: 问句时长估算：实测 25~28 字≈5.6s（≈0.21s/字），取 0.24 作保守上界；
+#: 长问句（>35 字）再按 0.30/字减 1.5s 兜一层，防估短导致「叮」早发截尾。
+PROMPT_SECS_PER_CHAR = 0.24
+PROMPT_SECS_PER_CHAR_LONG = 0.30
+PROMPT_SECS_LONG_CHARS = 35
+PROMPT_DUR_FLOOR_S = 2.0
+#: 兜底余量：无实测 dur 时，cap ＝估时 + 该余量（只作最后兜底，正常靠证据判完）。
+WAKE_DING_CAP_MARGIN_S = 2.0
+#: 有实测 dur 时：cap ＝dur − 停播腿提前量(0.8s) + 该余量（≈dur+0.2，保证不比停播更早）。
+PROMPT_STOP_LEAD_S = 0.8
+WAKE_DING_CAP_AFTER_END_S = 1.0
+#: 判定「播完」后再等这么久才放「叮」，把间隙稳定在 0.5–2s 的中段。
+WAKE_DING_GAP_S = 0.6
+#: 位置冻结判定：连续 N 次同读数（且 pos ≥ 该阈值）才认「真停了」。
+#: 覆盖 `status:2 pos:0`（读不到 dur）／`pos 中途骤停`；`pos 刚起步`（<1s）⛔ 判完。
+PROMPT_FREEZE_CONFIRM_POLLS = 3
+PROMPT_FREEZE_MIN_POS_MS = 1000.0
+PROMPT_FREEZE_TOLERANCE_MS = 50.0
+#: status:2 / pos:0 / dur 读不到（零态）连续 N 次且已等够 min(3s, 0.5×估时) ⇒ 认「设备已停」
+#: （现场 10:45 那单就卡在这里，只靠 cap 会拖到 6–9s）。
+PROMPT_STOP_CONFIRM_FRAC = 0.5
+PROMPT_STOP_CONFIRM_MAX_WAIT_S = 3.0
+
 
 def _settings():
     """配置读取点（测试可整体替换本函数，⛔ 各方法自己 `import get_settings`）。"""
@@ -300,12 +324,14 @@ class AfAskManager:
         且提示音失败**不阻塞**按压（D3）。
         """
         dialog = getattr(self.rt, "dialog", None)
+        # `delay` 只给「真回退」那条（无播放实体/HA 不可用）保留旧固定等待；正常腿由
+        # `_wake_wait_cap` 按「问句估时 − 起播提前量 + 余量」定上限（2026-12-12 修抖动）。
         delay = self._speak_secs(ask.prompt, dialog) + 1.5
         remaining = ask.deadline - self._clock()
         if remaining <= 1.0:
             logger.warning("AF_ASK_WAKE_SKIPPED ask=%s 剩余 %.1fs，不足等念完再唤醒", ask.ask_id, remaining)
             return
-        cap = min(delay, max(0.0, remaining - 1.0))
+        cap = self._wake_wait_cap(ask.prompt, remaining)
 
         # ② 同一道设备门：先挑出本次真会按压的设备，ding／press／完成探测都只对这批（D5）
         targets = self._wake_targets(ask, spoken)
@@ -400,23 +426,27 @@ class AfAskManager:
             return False
 
         started = self._clock()
-        deadline = started + max(0.0, cap_secs)
+        hard_deadline = started + max(0.0, cap_secs)
         floor_until = started + PROMPT_IDLE_FLOOR_S
         polls = 0
-        seen_playing = [False] * len(targets)
+        last_pos: list = [None] * len(targets)
+        frozen: list = [0] * len(targets)
+        max_dur_ms = 0.0
         aid_cache: dict = {}
         last = {"state": "?", "pos": None, "dur": None}
         while True:
             now = self._clock()
-            if now >= deadline:
-                logger.info("AF_ASK_WAKE_WAIT_FALLBACK ask=%s 原因=探测达上限 %.2fs poll=%d 最后读数=%s",
-                            ask.ask_id, max(0.0, cap_secs), polls, last)
+            if now >= hard_deadline:
+                logger.info("AF_ASK_WAKE_WAIT_FALLBACK ask=%s 原因=探测达上限 耗时=%.2fs poll=%d 最后读数=%s",
+                            ask.ask_id, now - started, polls, last)
                 return True
-            await self._sleep(min(PROMPT_POLL_S, deadline - now))
+            await self._sleep(min(PROMPT_POLL_S, hard_deadline - now))
             polls += 1
             if self._clock() <= floor_until:      # floor：这段时间内⛔ 判定
                 continue
             progs = []
+            done_flags = []
+            unreadable = False
             for idx, (dev, _wake) in enumerate(targets):
                 try:
                     prog = await self._probe_prompt_progress(dev, aid_cache)
@@ -424,15 +454,35 @@ class AfAskManager:
                     logger.info("AF_ASK_WAKE_WAIT_PROBE_FAILED ask=%s device=%s err=%s",
                                 ask.ask_id, getattr(dev, "id", ""), e)
                     prog = None
-                if prog and prog.get("playing"):
-                    seen_playing[idx] = True
-                progs.append((prog, seen_playing[idx]))
-            readable = [p for p, _s in progs if p is not None]
-            if len(readable) != len(targets):
+                if prog is None:
+                    unreadable = True
+                    done_flags.append(False)
+                    progs.append(None)
+                    continue
+                # DB138/DB139：取数走 `soft_num`，⛔ 裸 float() 铸形。
+                dur_v = soft_num(prog.get("dur"), "media_duration", default=0.0,
+                                 integer=False) or 0.0
+                if dur_v > max_dur_ms:
+                    max_dur_ms = dur_v
+                fin, last_pos[idx], frozen[idx] = self._judge_finished(
+                    prog, last_pos[idx], frozen[idx],
+                    elapsed=self._clock() - started,
+                    est=self._prompt_dur_estimate(ask.prompt))
+                done_flags.append(fin)
+                progs.append(prog)
+            if unreadable:
                 last = {"state": "<不可读>", "pos": None, "dur": None}
-                continue
-            last = self._prompt_progress(readable)
-            if all(self._progress_finished(p, s) for p, s in progs):
+            else:
+                last = self._prompt_progress(progs)
+            # 2026-12-12：实测 dur 一旦读到就收紧上限（治「估时偏长 ⇒ WAIT 拖到 9s」那类）
+            if max_dur_ms > 0:
+                dur_s = max_dur_ms / 1000.0
+                # 有实测 dur：cap 只比「停播腿的停止点」再晚 1s，既不早截也不干等
+                hard_deadline = min(hard_deadline,
+                                    started + max(1.5, dur_s - PROMPT_STOP_LEAD_S + WAKE_DING_CAP_AFTER_END_S))
+            if not unreadable and all(done_flags):
+                # 判定播完后刻意等一小段：叮相对问句尾的间隙稳定在 0.5–2s（⛔ 贴尾抢播）
+                await self._sleep(WAKE_DING_GAP_S)
                 logger.info("AF_ASK_WAKE_WAIT_COMPLETE ask=%s 耗时=%.2fs poll=%d 读数=%s",
                             ask.ask_id, self._clock() - started, polls, last)
                 return True
@@ -489,21 +539,59 @@ class AfAskManager:
         return bool(getattr(s, "xiaomi_service_token", "") and getattr(s, "xiaomi_user_id", ""))
 
     @staticmethod
-    def _progress_finished(prog: dict, seen_playing: bool) -> bool:
-        """单台「问句播完」判定。
+    def _prompt_dur_estimate(prompt: str) -> float:
+        """问句音频时长估算（秒）：0.24s/字；>35 字按 0.30/字减 1.5 兜一层（防估短截尾）。"""
+        n = len(prompt or "")
+        base = n * PROMPT_SECS_PER_CHAR
+        if n > PROMPT_SECS_LONG_CHARS:
+            base = max(base, n * PROMPT_SECS_PER_CHAR_LONG - 1.5)
+        return max(PROMPT_DUR_FLOOR_S, base)
 
-        - 位置到尾巴：`pos >= dur - 500ms`（与停播腿同口径）；
-        - 见过在播、现在不在播 ⇒ 真播完；
-        - **从没见过在播的「停」不算播完**（播放前的 `Stop`/`paused` 是最常见的假完成）。
+    @classmethod
+    def _wake_wait_cap(cls, prompt, remaining: float) -> float:
+        """等问句播完的墙钟上限（秒，只作最后兜底）：无实测 dur 时＝`估时 + 2s`，夹在 [1.5, remaining−1]。
+
+        2026-12-12：旧 cap 用 `_speak_secs+1.5`（0.32/字＋1.5）⇒ WAIT 拖到 6–9s。现在正常靠
+        证据（到尾巴／位置冻结／零态确认）判完，cap 只在「完全读不到」时兜底；
+        一旦读到实测 dur，改按 `dur − 0.8s + 1.0s` 收紧（见 `_wait_prompt_finished`）。
         """
+        est = cls._prompt_dur_estimate(prompt)
+        return min(max(1.5, est + WAKE_DING_CAP_MARGIN_S), max(0.0, remaining - 1.0))
+
+    @staticmethod
+    def _judge_finished(prog: dict, prev_pos, frozen_count: int, elapsed: float = 0.0,
+                        est: float = 0.0):
+        """单台「问句播完」判定（2026-12-12 去抖版）。返回 `(finished, new_prev_pos, new_frozen)`。
+
+        1. `playing`（status==1）⇒ 未完；
+        2. `pos >= dur − 500ms`（dur 读得到时）⇒ 完；
+        3. 零态（`pos<=0` 且 `dur` 读不到 且非 playing，如 `status:2 pos:0`）：
+           连续 `PROMPT_FREEZE_CONFIRM_POLLS` 次同一形状、且已等够 `min(3s, 0.5×估时)` ⇒ 认「已停」；
+        4. `pos < 1s`（刚起步/空态）⇒ ⛔ 判完；
+        5. 位置冻结：连续 N 次同读数（±50ms）⇒ 认「真停了」（覆盖 `pos 中途骤停`，如 2783）；
+        6. `dur` 读不到时**⛔ 拿 `pos>=dur-500` 挡掉判据，也⛔ 直接当完成**。
+        """
+        if not isinstance(prog, dict):
+            return False, prev_pos, 0
         # DB138/DB139：取数走 `soft_num`（不可解按默认 0），⛔ 裸 float() 铸形。
         pos = soft_num(prog.get("pos"), "media_position", default=0.0, integer=False) or 0.0
         dur = soft_num(prog.get("dur"), "media_duration", default=0.0, integer=False) or 0.0
-        if dur > 0 and pos >= dur - PROMPT_END_EPS_MS:
-            return True
         if prog.get("playing"):
-            return False
-        return bool(seen_playing)
+            return False, pos, 0
+        if dur > 0 and pos >= dur - PROMPT_END_EPS_MS:
+            return True, pos, 0
+        if pos <= 0 and dur <= 0:
+            # 零态：状态说停了但没有任何位置/时长读数——同一形状连续 N 次且等够才认
+            frozen = frozen_count + 1 if prev_pos == 0 else 1
+            wait_min = min(PROMPT_STOP_CONFIRM_MAX_WAIT_S, PROMPT_STOP_CONFIRM_FRAC * max(est, 0.0))
+            return (frozen >= PROMPT_FREEZE_CONFIRM_POLLS and elapsed >= wait_min), 0.0, frozen
+        if pos < PROMPT_FREEZE_MIN_POS_MS:
+            return False, pos, 0
+        if prev_pos is not None and abs(pos - prev_pos) <= PROMPT_FREEZE_TOLERANCE_MS:
+            frozen = frozen_count + 1
+        else:
+            frozen = 0
+        return frozen >= PROMPT_FREEZE_CONFIRM_POLLS, pos, frozen
 
     @staticmethod
     def _prompt_progress(progs: list) -> dict:
