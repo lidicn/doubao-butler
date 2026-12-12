@@ -63,7 +63,7 @@ PROMPT_SECS_PER_CHAR_LONG = 0.30
 PROMPT_SECS_LONG_CHARS = 35
 PROMPT_DUR_FLOOR_S = 2.0
 #: 兜底余量：无实测 dur 时，cap ＝估时 + 该余量（只作最后兜底，正常靠证据判完）。
-WAKE_DING_CAP_MARGIN_S = 2.0
+WAKE_DING_CAP_MARGIN_S = 1.2
 #: 有实测 dur 时：cap ＝dur − 停播腿提前量(0.8s) + 该余量（≈dur+0.2，保证不比停播更早）。
 PROMPT_STOP_LEAD_S = 0.8
 WAKE_DING_CAP_AFTER_END_S = 1.0
@@ -581,10 +581,9 @@ class AfAskManager:
         if dur > 0 and pos >= dur - PROMPT_END_EPS_MS:
             return True, pos, 0
         if pos <= 0 and dur <= 0:
-            # 零态：状态说停了但没有任何位置/时长读数——同一形状连续 N 次且等够才认
-            frozen = frozen_count + 1 if prev_pos == 0 else 1
-            wait_min = min(PROMPT_STOP_CONFIRM_MAX_WAIT_S, PROMPT_STOP_CONFIRM_FRAC * max(est, 0.0))
-            return (frozen >= PROMPT_FREEZE_CONFIRM_POLLS and elapsed >= wait_min), 0.0, frozen
+            # 零态（status:2 且 pos/dur 读不到）没有可信证据：⛔ 提前判完（会被设备谎报骗早），
+            # 交 cap 兜底 —— cap=估时+1.2s，落在问句尾后 0.5–2s。
+            return False, 0.0, 0
         if pos < PROMPT_FREEZE_MIN_POS_MS:
             return False, pos, 0
         if prev_pos is not None and abs(pos - prev_pos) <= PROMPT_FREEZE_TOLERANCE_MS:

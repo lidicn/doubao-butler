@@ -128,16 +128,17 @@ class _Base(unittest.IsolatedAsyncioTestCase):
 
 
 class OddZeroState(_Base):
-    async def test_zero_state_confirmed_by_repeat_not_cap(self):
-        """`state:2 pos:0 dur 读不到`：连续同形状 + 等够 3s ⇒ 认已停，⛔ 干等 cap。"""
+    async def test_zero_state_has_no_evidence_so_cap_bounds_it(self):
+        """`state:2 pos:0 dur 读不到`：无任何可信证据 ⇒ ⛔ 提前判完，交 cap（估时+1.2s）兜底。"""
         self.ha.states = {"media_player.xiao_zw_play_control":
                           lambda c: {"state": "Stop", "attributes": {}}}
         with self.assertLogs("butler.bus.af_ask", level="INFO") as cm:
             await self.mgr._arm_wake(self._ask(), self._spoken())
         ding = self._ding()
-        self.assertGreaterEqual(ding, 3.0, f"零态确认等不够：{ding:.2f}s")
-        self.assertLess(ding, self._cap() - 0.5, f"退化到 cap 兜底：{ding:.2f}s（cap={self._cap():.2f}）")
-        self.assertIn("AF_ASK_WAKE_WAIT_COMPLETE", " ".join(cm.output))
+        est = self.mgr._prompt_dur_estimate(PROMPT)
+        self.assertGreater(ding, 4.0, f"零态被当成播完、放早了：{ding:.2f}s")
+        self.assertLessEqual(ding, est + 1.2 + 0.3, f"超 cap：{ding:.2f}s")
+        self.assertIn("AF_ASK_WAKE_WAIT_FALLBACK", " ".join(cm.output))
 
 
 class OddMidStop(_Base):

@@ -245,15 +245,15 @@ class E2_假完成防护(_Base):
         self.assertAlmostEqual(ding, self._cap(), places=1, msg=f"应到 cap：{ding:.2f}s")
         self.assertIn("AF_ASK_WAKE_WAIT_FALLBACK", " ".join(cm.output))
 
-    async def test_e2b_production_shape_stop_without_position_confirmed_after_floor(self):
-        """2026-12-12 新口径：`state:Stop pos/dur 读不到`（零态）连续同形状且等够 ⇒ 认已停（⛔ 1s 就放）。"""
+    async def test_e2b_production_shape_stop_without_position_waits_to_cap(self):
+        """`state:Stop pos/dur 读不到`（零态）：无证据 ⇒ ⛔ 1s 放音，等到 cap（估时+1.2s）。"""
         self.ha.states = {"media_player.xiao_zw_play_control": lambda c: {"state": "Stop", "attributes": {}}}
         with self.assertLogs("butler.bus.af_ask", level="INFO") as cm:
             await self.mgr._arm_wake(self._ask(), self._spoken("xiao_zw"))
         ding = self._ding_times()[0]
         self.assertGreater(ding, 2.0, f"1 秒就放音＝残句被打断：{ding:.2f}s")
-        self.assertLessEqual(ding, 4.5, f"零态确认拖太久：{ding:.2f}s")
-        self.assertIn("AF_ASK_WAKE_WAIT_COMPLETE", " ".join(cm.output))
+        self.assertAlmostEqual(ding, self._cap(), places=1, msg=f"应到 cap：{ding:.2f}s")
+        self.assertIn("AF_ASK_WAKE_WAIT_FALLBACK", " ".join(cm.output))
 
 
 class E3_cap(_Base):
