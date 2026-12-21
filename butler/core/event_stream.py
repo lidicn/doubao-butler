@@ -64,12 +64,31 @@ def _ensure_table():
 
 
 def _infer_room(entity_id: str) -> str:
-    """从 entity_id 推断房间。"""
+    """从 entity_id 推断房间（关键字启发；2026-12-21 起优先走 HA area 注册表）。"""
     e = entity_id.lower()
     for key, room in ROOM_MAP.items():
         if key in e:
             return room
     return ""
+
+
+def _build_area_map(areas: list, devices: list, entities: list) -> dict:
+    """HA 三个注册表 → `{entity_id: 区域中文名}`（2026-12-21：修 room 全空）。
+
+    `config/entity_registry/list` 的 `entity.area_id` 优先，其次走 `device.area_id`；
+    区域名取 `config/area_registry/list` 的 `name`（现网 15 个区域，如 客厅/卧室/书房）。
+    """
+    area_name = {a.get("area_id"): a.get("name") for a in (areas or []) if a.get("area_id")}
+    dev_area = {d.get("id"): d.get("area_id") for d in (devices or []) if d.get("id")}
+    out: dict = {}
+    for e in entities or []:
+        eid = e.get("entity_id")
+        if not eid:
+            continue
+        aid = e.get("area_id") or dev_area.get(e.get("device_id") or "")
+        if aid and area_name.get(aid):
+            out[eid] = area_name[aid]
+    return out
 
 
 def _infer_type(entity_id: str) -> str:
@@ -93,6 +112,32 @@ class EventStream:
         self._window: deque = deque(maxlen=500)
         # 当前设备状态快照
         self._states: dict[str, dict] = {}
+        # 2026-12-21：HA 注册表来的 entity_id → 区域中文名（空则退回 _infer_room 关键字）
+        self._room_by_entity: dict[str, str] = {}
+
+    def _room_of(self, entity_id: str) -> str:
+        return self._room_by_entity.get(entity_id) or _infer_room(entity_id)
+
+    async def _load_area_map(self, ws) -> None:
+        """连上 HA 后拉三个注册表，建 `{entity_id: 区域名}`（失败只告警，不卡事件流）。"""
+        try:
+            out: dict = {}
+            for i, t in ((91, "config/area_registry/list"),
+                         (92, "config/device_registry/list"),
+                         (93, "config/entity_registry/list")):
+                await ws.send_json({"id": i, "type": t})
+                while True:
+                    m = await asyncio.wait_for(ws.receive_json(), timeout=15)
+                    if m.get("id") == i:
+                        out[t] = m.get("result") or []
+                        break
+            self._room_by_entity = _build_area_map(
+                out.get("config/area_registry/list"),
+                out.get("config/device_registry/list"),
+                out.get("config/entity_registry/list"))
+            logger.info("event_stream area map loaded: %d entities", len(self._room_by_entity))
+        except Exception as e:
+            logger.warning("event_stream area map load failed: %s（房间退回关键词推断）", e)
 
     def start(self):
         if self._task and not self._task.done():
@@ -134,6 +179,9 @@ class EventStream:
                         raise RuntimeError(f"HA websocket auth failed: {msg}")
                     logger.info("event_stream HA auth ok")
 
+                # 2026-12-21：先拉 area 注册表（room 从「未知」变成真房间名），失败不影响订阅
+                await self._load_area_map(ws)
+
                 # 订阅 state_changed
                 await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "state_changed"})
                 logger.info("event_stream subscribed state_changed, listening...")
@@ -167,7 +215,7 @@ class EventStream:
                                 "ts": time.time(),
                                 "entity_id": eid,
                                 "state": state,
-                                "room": _infer_room(eid),
+                                "room": self._room_of(eid),
                                 "event_type": _infer_type(eid),
                                 "attributes": {k: v for k, v in list(attrs.items())[:5] if isinstance(v, (str, int, float, bool))},
                             }
@@ -245,7 +293,7 @@ class EventStream:
             "ts": ts_val,
             "entity_id": entity_id,
             "state": state,
-            "room": _infer_room(entity_id),
+            "room": self._room_of(entity_id),
             "event_type": _infer_type(entity_id),
             "attributes": {k: v for k, v in list(attrs.items())[:5] if isinstance(v, (str, int, float, bool))},
         }

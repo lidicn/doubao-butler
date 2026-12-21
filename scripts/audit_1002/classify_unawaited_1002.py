@@ -202,8 +202,10 @@ SITES = [
     # 1011-b201 re-anchor 260→261 / 268→269：批201 DB47 在 event_stream.py 顶部净插 1 行 import
     #   （`bounded_ws_connect` 单点），两条调用点本体一字未动——按符号现读重钉：
     #   `conn.execute` 仍落在 `async def _handle_event`（现读 :261），`write_failures.record` 现读 :269。
-    ("core/event_stream.py", 261, "execute"),
-    ("core/event_stream.py", 269, "record"),
+    # 1221（briefing 房间映射）re-anchor 261→309 / 269→317：event_stream.py 新增 area 注册表三方法，
+    #   两枚调用点本体一字未动（按符号现读重钉）。
+    ("core/event_stream.py", 309, "execute"),
+    ("core/event_stream.py", 317, "record"),
     ("core/perception_learn.py", 192, "execute"),
     ("core/perception_learn.py", 198, "execute"),
     ("core/perception_learn.py", 213, "execute"),

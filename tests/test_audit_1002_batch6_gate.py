@@ -187,11 +187,11 @@ ANCHORS = [
     ("bus/mqtt_client.py", "MQTTClient", "stop", 159),   # 批138 re-anchor 155→156；1013-b207R2 re-anchor 156→158（同上，`def_at` 现读 kind=sync）；1015-b224 re-anchor 158→159（同上，那段注释净 +1 整体下移）
     ("integrations/ilink/bridge.py", "ILinkBridge", "start", 59),  # 1013-b213 re-anchor 56→59（批213 会话档收编：顶部 `atomic_json` import 1 行＋`__init__` 里 `_unreadable_users` 名册 2 注释＋1 赋值，`def` 本体一字未动，`def_at` 现读 kind=sync）
     ("integrations/ilink/bridge.py", "ILinkBridge", "stop", 70),   # 1013-b213 re-anchor 67→70（同上，净插 3 行整体下移）
-    ("core/event_stream.py", "EventStream", "start", 97),   # 1011-b201 re-anchor 96→97（批201 DB47 顶部净插 1 行 import，def 本体一字未动，门自己现读报的数）
+    ("core/event_stream.py", "EventStream", "start", 142),   # 1011-b201 re-anchor 96→97（批201 DB47 顶部净插 1 行 import，def 本体一字未动，门自己现读报的数）；1221 re-anchor 97→142（加 event_stream area 注册表拉取：__init__ 增 `_room_by_entity`/`_room_of`/`_load_area_map` 三方法，def 本体一字未动）
     # 批189 新锚两枚：关停腿 app.py:883／:888（1011-b190 重钉后；批197 后 :885／:890；1015-b221 后
     #   现读 :899／:904，见 `classify_unawaited_1002.py` 的 1015-b221-REANCHOR 注）的判定撑在这两个 def 的
     #   「同步」性质上，谁把它们翻成 `async def` 而不动调用点，这里当场红（`def_at` 现读均 kind=sync）。
-    ("core/event_stream.py", "EventStream", "stop", 105),  # 1011-b201 re-anchor 104→105（批201 DB47 顶部净插 1 行 import，def 本体一字未动）
+    ("core/event_stream.py", "EventStream", "stop", 150),  # 1011-b201 re-anchor 104→105（批201 DB47 顶部净插 1 行 import，def 本体一字未动）；1221 re-anchor 105→150（同 start）
     ("integrations/ha.py", "HAClient", "stop_xiaomi_token_refresh", 84),  # 1013-b214 re-anchor 67→84（批211·V42/V43 在 `class HAClient` 上方净插模块级 `_forget_task_when_done()`＋`__init__` 里逐实例建表两行注释，`def` 本体一字未动，`def_at` 现读 kind=sync）
     # 批190 新锚一枚：`app.py:897`（`rt.ha.cancel_watch_tasks()`，批197 后 :899；1015-b221 后现读 :913）
     #   同一条形状撑在 def 的同步性质上。

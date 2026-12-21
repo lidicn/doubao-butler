@@ -42,6 +42,8 @@ def is_degenerate_content(text: str) -> bool:
 # 判「语义胡言」不能靠词表——那一半靠 prompt 的「无数据不提示」硬规则，见 `_build_prompt`。
 _SCAFFOLD_TOKENS = ("新闻候选", "生活提醒：", "天气：", "规则：", "家里今天的情况")
 _PLACEHOLDER_TOKENS = ("undefined", "null", "None", "{", "}")
+# 2026-12-21：推测词闸门——数据里没有的「估计/可能/大概」是编造的入口，命中即判坏重试。
+_SPECULATION_TOKENS = ("估计", "可能", "大概", "也许", "或许", "猜测")
 
 
 def _briefing_is_bad(text: str) -> bool:
@@ -49,6 +51,8 @@ def _briefing_is_bad(text: str) -> bool:
     if is_degenerate_content(t):
         return True
     if "失败" in t:
+        return True
+    if any(tok in t for tok in _SPECULATION_TOKENS):
         return True
     return any(tok in t for tok in _SCAFFOLD_TOKENS + _PLACEHOLDER_TOKENS)
 
@@ -110,11 +114,14 @@ def _build_report() -> dict:
         if hour >= 23 or hour < 2:
             late_night_count += 1
         if etype in ("light", "climate", "media") and len(key_changes) < 10:
-            key_changes.append({"time": dt.strftime("%H:%M"), "device": eid.split(".")[-1][:20], "room": room or ""})
+            key_changes.append({"time": dt.strftime("%H:%M"), "device": eid.split(".")[-1][:20],
+                                "room": room or "", "state": state})
 
+    top_rooms = [r for r, _ in sorted(room_events.items(), key=lambda x: -x[1])
+                 if r and r != "未知"][:3]
     return {
         "total_events": len(rows),
-        "top_rooms": [r for r, _ in sorted(room_events.items(), key=lambda x: -x[1])[:3]],
+        "top_rooms": top_rooms,
         "late_night_events": late_night_count,
         "key_changes": key_changes,
     }
@@ -196,6 +203,8 @@ def _build_prompt(persona: str, report: dict, weather: str, news: list[str],
         "",
         "规则：",
         "1. 自己判断什么值得说，什么不值得；【最重要】不确定的事不要乱说，没数据就不提",
+        "1b. 【硬规则】只许复述下面【数据】里写明的事实：⛔ 推测原因、⛔ 补充没给出的时间/人物/情绪/建议；"
+        "人格里的性格设定（熬夜/匆忙等）只是说话语气，⛔ 当成今天的事实",
     ]
     n = 2
     if has_news:
