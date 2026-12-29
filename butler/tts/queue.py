@@ -278,6 +278,7 @@ class TTSQueue:
         # 2026-12-29 v2 第二批 房间锁：正在占的锁 key（room:/device:/device_ref:/ *）＋在跑的 task
         self._busy_keys: set[str] = set()
         self._inflight: set[asyncio.Task] = set()
+        self._running: dict[asyncio.Task, TTSItem] = {}
 
         self._played = 0
         self._failed = 0
@@ -285,7 +286,7 @@ class TTSQueue:
         self._replaced = 0
         self._dropped: dict[str, int] = {
             "empty": 0, "quiet": 0, "cooldown": 0,
-            "paused": 0, "expired": 0, "overload": 0,
+            "paused": 0, "expired": 0, "overload": 0, "interrupted": 0,
         }
 
     # ── 基础设施 ──────────────────────────────────────────────────
@@ -465,6 +466,10 @@ class TTSQueue:
         self._q.insert(idx, item)
         self._wake_now()
 
+        # 2026-12-29 v2 第三批：P1 插队 + 打断（只打与它锁冲突的低档在播；被打断条记 interrupted）
+        if item.priority == PRIORITY_ALERT:
+            self._preempt_for(item)
+
         self._note_trigger(now, "enqueue")
         return EnqueueResult(
             True, REASON_REPLACED if replaced else REASON_QUEUED, item, len(self._q), replaced,
@@ -537,7 +542,12 @@ class TTSQueue:
         self._busy_keys.update(keys)
         task = asyncio.create_task(self._run_item(item, keys))
         self._inflight.add(task)
-        task.add_done_callback(self._inflight.discard)
+        self._running[task] = item
+        task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._inflight.discard(task)
+        self._running.pop(task, None)
 
     async def _run_item(self, item: TTSItem, keys: tuple[str, ...]) -> None:
         """run() 的并发腿：speak → 等本条真播完（房间锁持到播完）→ 放锁。"""
@@ -566,6 +576,64 @@ class TTSQueue:
             for k in keys:
                 self._busy_keys.discard(k)
             self._wake_now()
+
+    # ── P1 插队/打断（2026-12-29 v2 第三批） ─────────────────────
+    @staticmethod
+    def _keys_conflict(a: set[str], b: set[str]) -> bool:
+        if not a or not b:
+            return False
+        if "*" in a or "*" in b:
+            return True
+        return bool(a & b)
+
+    def _preempt_for(self, item: TTSItem) -> int:
+        """P1 入队后：只打断与它锁冲突的低档在播（同房/同设备）；被打断条记 interrupted、不重播。"""
+        pkeys = set(self._lock_keys(item))
+        victims = []
+        for task, running in list(self._running.items()):
+            if running is item or running.priority <= PRIORITY_ALERT:
+                continue
+            if not self._keys_conflict(pkeys, set(self._lock_keys(running))):
+                continue
+            if getattr(running, "_preempted", False):
+                continue
+            victims.append((task, running))
+        for task, running in victims:
+            running._preempted = True
+            self._dropped["interrupted"] = self._dropped.get("interrupted", 0) + 1
+            logger.warning(
+                "TTS_PREEMPT by_job=%s priority=%s victim_job=%s victim_priority=%s room=%s",
+                item.job_id or "-", item.priority, running.job_id or "-",
+                running.priority, running.room or "-")
+            logger.warning(
+                "TTS_INTERRUPTED job=%s trace=%s priority=%s text=%.30s",
+                running.job_id or "-", running.trace_id or "-", running.priority,
+                running.text)
+            self._fire_preempt(task, running)
+        return len(victims)
+
+    def _fire_preempt(self, task: asyncio.Task, victim: TTSItem) -> None:
+        """已派发到设备 → speaker.preempt 发 stop 三连；还在合成（没 resolved）→ 直接取消该 task。"""
+        if not getattr(victim, "_resolved_device_ids", None):
+            task.cancel()
+            return
+        preempt = getattr(self.speaker, "preempt", None)
+        if not callable(preempt):
+            task.cancel()
+            return
+        try:
+            res = preempt(victim)
+            if inspect.isawaitable(res):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                t = loop.create_task(res)
+                self._bg.add(t)
+                t.add_done_callback(self._bg.discard)
+        except Exception as e:
+            logger.warning("TTS_PREEMPT 调用失败 victim=%s: %s", victim.job_id or "-", e)
+            task.cancel()
 
     def _wake_now(self) -> None:
         """叫醒入睡的 worker。worker 还没起（或已退）⇒ 空操作：run() 头一圈必查一次，⛔ 丢唤醒。"""

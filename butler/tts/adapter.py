@@ -196,6 +196,18 @@ class TTSManagerSpeaker:
                 logger.warning("wait_playback_done failed uid=%s: %s", uid, e)
                 return
 
+    async def preempt(self, item: TTSItem) -> None:
+        """2026-12-29 v2 第三批 P1 打断：对该条在播的每个设备发 stop_xiaomi_playback 三连。"""
+        ha = getattr(self.manager, "ha", None)
+        stop = getattr(ha, "stop_xiaomi_playback", None)
+        if stop is None:
+            return
+        for uid in list(getattr(item, "_resolved_device_ids", ()) or ()):
+            try:
+                await stop(uid)
+            except Exception as e:
+                logger.warning("TTS_PREEMPT stop failed uid=%s: %s", uid, e)
+
     async def stop(self, device_id: str | None = None) -> None:
         """停止播放（HA 层面）。"""
         if self.manager.ha is not None and device_id:
