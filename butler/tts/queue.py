@@ -94,6 +94,7 @@ ENGINE_NOWVOICE = "nowvoice"       # 默认：nowvoice 合成 + 缓存
 ENGINE_XIAOMI = "xiaomi"           # 小爱原生 TTS 即时（notify_message，不合成）
 ENGINE_CHOICES = (ENGINE_NOWVOICE, ENGINE_XIAOMI)
 REASON_DROPPED_BAD_ENGINE = "dropped_bad_engine"
+REASON_DROPPED_STORM = "dropped_storm"
 
 
 def _band(priority: int) -> int:
@@ -126,6 +127,7 @@ class TTSItem:
     room: str = ""
     voice: str | None = None
     member: str = ""
+    source: str = ""                   # 2026-12-29 v2 第五批：来源标识（风暴熔断用）
     backend: str | None = None
     speed: float | None = None
     engine: str = ""                   # "" → config.default_engine（nowvoice）；"xiaomi" → 小爱原生 TTS 即时
@@ -200,6 +202,12 @@ class TTSQueueConfig:
     room_lock_enabled: bool = True
     # 2026-12-29 语音队列 v2 第四批：默认引擎（nowvoice 预生成；xiaomi=小爱原生即时）
     default_engine: str = ENGINE_NOWVOICE
+    # 2026-12-29 语音队列 v2 第五批：风暴熔断（按来源/按房间；0=关；P1 永远放行）
+    storm_window_s: float = 60.0
+    storm_max_per_source: int = 0
+    storm_silence_s: float = 120.0
+    storm_max_per_room: int = 0
+    storm_room_silence_s: float = 120.0
     # 音量
     volume_by_priority: dict[int, int] = field(
         default_factory=lambda: {1: 80, 2: 60, 3: 30, 4: 30, 5: 30}
@@ -287,6 +295,8 @@ class TTSQueue:
         self._busy_keys: set[str] = set()
         self._inflight: set[asyncio.Task] = set()
         self._running: dict[asyncio.Task, TTSItem] = {}
+        self._storm_events: dict[str, deque] = {}
+        self._storm_until: dict[str, float] = {}
 
         self._played = 0
         self._failed = 0
@@ -331,6 +341,25 @@ class TTSQueue:
             return bool(self._busy_keys)
         return bool(keys & self._busy_keys)
 
+    def _storm_hit(self, key: str, *, limit: int, window: float, silence: float,
+                   now: float) -> bool:
+        """风暴熔断计数（滑窗）；命中→该 key 静音 silence 秒并返回 True（这条也拒）。"""
+        if limit <= 0:
+            return False
+        if now < self._storm_until.get(key, 0.0):
+            return True
+        dq = self._storm_events.setdefault(key, deque())
+        while dq and dq[0] <= now - window:
+            dq.popleft()
+        dq.append(now)
+        if len(dq) > limit:
+            self._storm_until[key] = now + silence
+            logger.warning("TTS_STORM_BREAKER key=%s count=%d window=%.0fs silence=%.0fs",
+                           key, len(dq), window, silence)
+            dq.clear()
+            return True
+        return False
+
     def __len__(self) -> int:
         return len(self._q)
 
@@ -365,6 +394,7 @@ class TTSQueue:
         room: str = "",
         voice: str | None = None,
         member: str = "",
+        source: str = "",
         backend: str | None = None,
         speed: float | None = None,
         engine: str | None = None,
@@ -380,7 +410,7 @@ class TTSQueue:
             TTSItem(
                 text=text, priority=priority, device_id=device_id, device_ref=device_ref,
                 room=room,
-                voice=voice, member=member, backend=backend, speed=speed,
+                voice=voice, member=member, source=source, backend=backend, speed=speed,
                 engine=engine or "",
                 volume=volume, whole_house=whole_house, ttl_s=ttl_s,
                 override_quiet=override_quiet, dedupe_key=dedupe_key, job_id=job_id,
@@ -421,6 +451,21 @@ class TTSQueue:
             return self._reject("text_too_long", REASON_DROPPED_TEXT_TOO_LONG, item)
         if self.config.text_max_est_ms and item.duration_ms > self.config.text_max_est_ms:
             return self._reject("text_too_long", REASON_DROPPED_TEXT_TOO_LONG, item)
+
+        # 2026-12-29 v2 第五批：风暴熔断（按来源/按房间；P1 永远放行）
+        if item.priority != PRIORITY_ALERT:
+            if (self.config.storm_max_per_source and item.source
+                    and self._storm_hit("source:" + item.source,
+                                        limit=self.config.storm_max_per_source,
+                                        window=self.config.storm_window_s,
+                                        silence=self.config.storm_silence_s, now=now)):
+                return self._reject("storm", REASON_DROPPED_STORM, item)
+            if (self.config.storm_max_per_room and item.room
+                    and self._storm_hit("room:" + str(item.room).strip(),
+                                        limit=self.config.storm_max_per_room,
+                                        window=self.config.storm_window_s,
+                                        silence=self.config.storm_room_silence_s, now=now)):
+                return self._reject("storm", REASON_DROPPED_STORM, item)
 
         # 夜间静默（入队侧）
         if (self._quiet_active(now) and not self.config.quiet_override
@@ -464,7 +509,7 @@ class TTSQueue:
                 self._paused_until = now + self.config.overload_pause_s
                 self._pause_reason = "overload"
             logger.warning(
-                "TTS 队列过载：阈值 %d，丢最低优先级 %d 条（P1 告警档不丢），当前这条照收%s",
+                "TTS_OVERLOAD TTS 队列过载：阈值 %d，丢最低优先级 %d 条（P1 告警档不丢），当前这条照收%s",
                 self.config.overload_threshold, shed,
                 "" if already_paused
                 else "，并暂停 %.0fs（只挡非 P1 新负载）" % self.config.overload_pause_s,
@@ -487,6 +532,14 @@ class TTSQueue:
             self._preempt_for(item)
 
         self._note_trigger(now, "enqueue")
+        logger.info(
+            "TTS_ENQUEUE_OK job=%s trace=%s priority=%s room=%s device=%s engine=%s source=%s len=%d est_ms=%d",
+            item.job_id, item.trace_id or "-", item.priority, item.room or "-",
+            item.device_id or item.device_ref or "-", item.engine or "-",
+            item.source or "-", len(item.text or ""), item.duration_ms)
+        if replaced:
+            logger.info("TTS_REPLACED job=%s trace=%s replaced=%d", item.job_id,
+                        item.trace_id or "-", replaced)
         return EnqueueResult(
             True, REASON_REPLACED if replaced else REASON_QUEUED, item, len(self._q), replaced,
             item.duration_ms,
@@ -525,6 +578,9 @@ class TTSQueue:
                 i += 1                        # 同房/同设备正在播：看下一条（跨房照跑）
                 continue
             del self._q[i]
+            logger.info("TTS_DISPATCH job=%s trace=%s priority=%s room=%s device=%s",
+                        item.job_id or "-", item.trace_id or "-", item.priority,
+                        item.room or "-", item.device_id or item.device_ref or "-")
             self._note_trigger(now, "playback")
             return item
         return None
@@ -585,6 +641,9 @@ class TTSQueue:
                         await waiter(item)
                     except Exception as e:      # fail-open：等播完失败不拖死队列
                         logger.warning("TTSQueue 等播完失败 job=%s: %s", item.job_id, e)
+                logger.info("TTS_PLAYED_DONE job=%s trace=%s device=%s engine=%s",
+                            item.job_id or "-", item.trace_id or "-",
+                            item.device_id or item.device_ref or "-", item.engine or "-")
             else:
                 self._failed += 1
                 logger.warning("TTSQueue 播放返回失败 job=%s", item.job_id)
@@ -846,7 +905,7 @@ class TTSQueue:
             self._cooldown_until = now + self.config.breaker_cooldown_s
             self._triggers.clear()
             logger.warning(
-                "TTS 熔断触发：%.0fs 内 %d 次 → 冷却 %.0fs（期间丢弃非 P1）",
+                "TTS_BREAKER 熔断触发：%.0fs 内 %d 次 → 冷却 %.0fs（期间丢弃非 P1）",
                 self.config.breaker_window_s,
                 self.config.breaker_threshold,
                 self.config.breaker_cooldown_s,

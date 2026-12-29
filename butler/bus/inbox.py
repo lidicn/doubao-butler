@@ -387,6 +387,7 @@ class InboxGate:
                 device_ref=target_id,
                 member=note["source"], override_quiet=note["override_quiet"],
                 trace_id=note["trace_id"], engine=note.get("engine") or None,
+                source=note["source"],
             )
             if accepted:
                 today = self.budget_consume(note["source"])
