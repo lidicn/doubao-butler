@@ -446,7 +446,8 @@ async def queue_enqueue(request):
     override_quiet = body_bool(body, "override_quiet", default=False)
     r = q.enqueue(text, priority=priority, device_id=device_id, room=room,
                   backend=backend, voice=voice, override_quiet=override_quiet)
-    return ok({"accepted": r.accepted, "reason": r.reason, "size": q.status()["size"]})
+    return ok({"accepted": r.accepted, "reason": r.reason, "size": q.status()["size"],
+               "est_ms": getattr(r, "est_ms", 0)})
 
 def routes():
     return [

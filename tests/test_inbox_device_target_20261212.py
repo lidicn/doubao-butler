@@ -199,10 +199,25 @@ class _FakeHA:
         return {LEFT_ENTITY: LEFT_UID, RIGHT_ENTITY: RIGHT_UID}.get(entity)
 
 
+class _FakePQueue:
+    def __init__(self):
+        self.enqueued = []
+
+    async def enqueue(self, uid, res, trace_id=""):
+        self.enqueued.append((uid, res, trace_id))
+        return True
+
+
 class _FakeManager:
     def __init__(self):
         self.ha = _FakeHA()
         self.spoken = []
+        self.queue = _FakePQueue()
+        self.synth_calls = 0
+
+    async def synthesize(self, text, **kw):
+        self.synth_calls += 1
+        return types.SimpleNamespace(provider="fake")
 
     async def speak(self, text, **kw):
         self.spoken.append((text, kw))
@@ -230,11 +245,12 @@ class AdapterDeviceRefTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
         self.assertEqual(self.mgr.spoken, [], "⛔ 回退 room 去播")
 
-    async def test_room_path_unchanged(self):
+    async def test_room_path_fans_out_all_devices(self):
+        """2026-12-29 v2：room 腿改为扇出该房间所有 xiaomi（不再是只有第一台）。"""
         ok = await self.speaker.speak(TTSItem(text="房间", room="客厅"))
         self.assertTrue(ok)
-        self.assertEqual(self.mgr.spoken[0][1]["device_id"], LEFT_UID,
-                         "room 腿应仍是同房第一台（左）")
+        self.assertEqual([u for u, _, _ in self.mgr.queue.enqueued], [LEFT_UID, RIGHT_UID])
+        self.assertEqual(self.mgr.synth_calls, 1, "多台共用一次合成")
 
     async def test_device_id_semantics_untouched(self):
         """显式 device_id（ubus）仍直通，不经登记表。"""

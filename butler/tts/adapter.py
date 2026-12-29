@@ -39,22 +39,32 @@ class TTSManagerSpeaker:
         from butler.runtime import get_runtime
         return get_runtime().devices
 
-    def _player_entity(self, room: str) -> str:
-        """先问登记表（enabled 的 xiaomi 且有 ha_player_entity，同房间取顺序里第一只），再退回硬编码表。
+    def _player_entities(self, room: str) -> list:
+        """room → 该房间**所有**可播 xiaomi 的 ha_player_entity（2026-12-29 语音队列 v2 扇出多台）。
 
-        DCD 20261104 T1/T5：入站 room 可能是 HA area_id（如 shu_fang），
-        先经登记表边界归一到显示名再比对，双读旧中文名。
+        登记表（devices）为准、`_canonical_room` 归一；一条都没有才退硬编码表。
         """
         reg = self._registry()
         canonical = room
         if reg is not None:
             if hasattr(reg, "_canonical_room"):
                 canonical = reg._canonical_room(room) or room
-            for dev in reg.all():
-                if (dev.enabled and dev.type == "xiaomi" and dev.room == canonical
-                        and dev.ha_player_entity):
-                    return dev.ha_player_entity
-        return ROOM_TO_PLAYER_ENTITY.get(canonical, "")
+            out = [dev.ha_player_entity for dev in reg.all()
+                   if (dev.enabled and dev.type == "xiaomi" and dev.room == canonical
+                       and dev.ha_player_entity)]
+            if out:
+                return out
+        ent = ROOM_TO_PLAYER_ENTITY.get(canonical, "")
+        return [ent] if ent else []
+
+    def _player_entity(self, room: str) -> str:
+        """先问登记表（enabled 的 xiaomi 且有 ha_player_entity，同房间取顺序里第一只），再退回硬编码表。
+
+        DCD 20261104 T1/T5：入站 room 可能是 HA area_id（如 shu_fang），
+        先经登记表边界归一到显示名再比对，双读旧中文名。
+        """
+        ents = self._player_entities(room)
+        return ents[0] if ents else ""
 
     async def speak(self, item: TTSItem) -> bool:
         """播一条：合成 + 播放到指定设备。
@@ -86,20 +96,25 @@ class TTSManagerSpeaker:
                                item.device_ref, dev.ha_player_entity)
                 return False
 
-        # room → ha_player_entity → xiaoai_id 解析
-        if not device_id and item.room:
-            player_entity = self._player_entity(item.room)
-            if player_entity and self.manager.ha is not None:
+        # room → ha_player_entity(s) → xiaoai_id(s)（2026-12-29 v2：room 扇出该房间**所有** xiaomi）
+        if not device_id and item.room and self.manager.ha is not None:
+            uids = []
+            for player_entity in self._player_entities(item.room):
                 try:
                     xiaoai_id = await self.manager.ha.get_xiaoai_id(player_entity)
-                    if xiaoai_id:
-                        device_id = xiaoai_id
-                        logger.debug("room '%s' -> %s -> xiaoai_id %s",
-                                   item.room, player_entity, xiaoai_id)
-                    else:
-                        logger.warning("get_xiaoai_id returned empty for %s", player_entity)
                 except Exception as e:
                     logger.warning("get_xiaoai_id failed for %s: %s", player_entity, e)
+                    continue
+                if xiaoai_id:
+                    uids.append(xiaoai_id)
+                    logger.debug("room '%s' -> %s -> xiaoai_id %s",
+                                 item.room, player_entity, xiaoai_id)
+                else:
+                    logger.warning("get_xiaoai_id returned empty for %s", player_entity)
+            if len(uids) > 1:
+                return await self._speak_room_many(item, uids)
+            if uids:
+                device_id = uids[0]
 
         if not device_id:
             logger.warning("no device resolved for room '%s', skipping playback", item.room)
@@ -124,6 +139,36 @@ class TTSManagerSpeaker:
         except Exception as e:
             logger.warning("TTSQueue speaker failed: %s | %.30s", e, item.text)
             raise
+
+    async def _speak_room_many(self, item: TTSItem, uids: list) -> bool:
+        """room 扇出多台（2026-12-29 v2）：合成**一次** → 逐台 playback 队列 enqueue（同一 URL）。
+
+        ⛔ 每台各合成一遍（nowvoice 一条 7–10s，N 台就是 N 倍）；⛔ 另造第二套通道（仍走
+        `manager.queue` 的 per-device worker，拿到的是同一份 TTSResult）。
+        """
+        try:
+            res = await self.manager.synthesize(
+                item.text, member=item.member, voice=item.voice,
+                backend=item.backend, speed=item.speed,
+            )
+        except Exception as e:
+            logger.warning("TTSQueue room fanout synth failed: %s | %.30s", e, item.text)
+            raise
+        if res is None:
+            return False
+        logger.info("TTS_SPEAK via=queue trace=%s len=%d voice=%s backend=%s device=%s",
+                    item.trace_id or "-", len(item.text or ""), item.voice or "-",
+                    item.backend or "-", ",".join(uids))
+        logger.info("TTS_ENGINE via=queue trace=%s engine=%s device=%s",
+                    item.trace_id or "-", getattr(res, "provider", "-") or "-", ",".join(uids))
+        ok_any = False
+        for uid in uids:
+            try:
+                await self.manager.queue.enqueue(uid, res, trace_id=item.trace_id or "")
+                ok_any = True
+            except Exception as e:
+                logger.warning("TTSQueue room fanout enqueue failed uid=%s: %s", uid, e)
+        return ok_any
 
     async def stop(self, device_id: str | None = None) -> None:
         """停止播放（HA 层面）。"""

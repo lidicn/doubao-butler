@@ -87,6 +87,8 @@ REASON_DROPPED_EMPTY = "dropped_empty"
 REASON_DROPPED_QUIET = "dropped_quiet"
 REASON_DROPPED_COOLDOWN = "dropped_cooldown"
 REASON_DROPPED_PAUSED = "dropped_paused"
+# 2026-12-29 语音队列 v2：字数/估时硬闸
+REASON_DROPPED_TEXT_TOO_LONG = "dropped_text_too_long"
 
 
 def _band(priority: int) -> int:
@@ -154,6 +156,8 @@ class EnqueueResult:
     item: TTSItem | None
     queue_size: int
     replaced: int = 0
+    # 2026-12-29 v2：字数→时长估算（毫秒）回执（调用方/API 可见；0=未算）
+    est_ms: int = 0
 
 
 @dataclass
@@ -183,6 +187,9 @@ class TTSQueueConfig:
     per_char_ms: int = 200
     fixed_buffer_ms: int = 2000
     whole_house_extra_ms: int = 3000
+    # 2026-12-29 语音队列 v2：字数/估时硬闸（0 = 关；参数，测试逐步调优）
+    text_max_chars: int = 200
+    text_max_est_ms: int = 30000
     # 音量
     volume_by_priority: dict[int, int] = field(
         default_factory=lambda: {1: 80, 2: 60, 3: 30, 4: 30, 5: 30}
@@ -294,6 +301,19 @@ class TTSQueue:
         """夜间静默全局手动覆盖。"""
         self.config.quiet_override = bool(value)
 
+    def _reject(self, key: str, reason: str, item: TTSItem | None = None) -> EnqueueResult:
+        """统一丢弃出口：记账 + 点名日志（2026-12-29 全量 TTS 行为日志）。"""
+        self._dropped[key] = self._dropped.get(key, 0) + 1
+        logger.warning(
+            "TTS_DROPPED reason=%s priority=%s len=%d job=%s trace=%s",
+            reason,
+            getattr(item, "priority", "-"),
+            len(getattr(item, "text", "") or ""),
+            getattr(item, "job_id", "") or "-",
+            getattr(item, "trace_id", "") or "-",
+        )
+        return EnqueueResult(False, reason, None, len(self._q))
+
     # ── 入队 ──────────────────────────────────────────────────────
     def enqueue(
         self,
@@ -330,8 +350,7 @@ class TTSQueue:
         if not isinstance(item.priority, int) or not (PRIORITY_MIN <= item.priority <= PRIORITY_MAX):
             raise ValueError(f"priority 必须是 {PRIORITY_MIN}-{PRIORITY_MAX} 的整数: {item.priority!r}")
         if not (item.text or "").strip():
-            self._dropped["empty"] += 1
-            return EnqueueResult(False, REASON_DROPPED_EMPTY, None, len(self._q))
+            return self._reject("empty", REASON_DROPPED_EMPTY, item)
 
         now = self._now()
         self._sweep(now)
@@ -349,22 +368,25 @@ class TTSQueue:
             self._seq += 1
             item.job_id = f"tts-{int(now)}-{self._seq}"
 
+        # 2026-12-29 v2 字数/估时硬闸（参数）：超限拒收并点名（⛔ 静默丢）
+        if self.config.text_max_chars and len(item.text or "") > self.config.text_max_chars:
+            return self._reject("text_too_long", REASON_DROPPED_TEXT_TOO_LONG, item)
+        if self.config.text_max_est_ms and item.duration_ms > self.config.text_max_est_ms:
+            return self._reject("text_too_long", REASON_DROPPED_TEXT_TOO_LONG, item)
+
         # 夜间静默（入队侧）
         if (self._quiet_active(now) and not self.config.quiet_override
                 and item.priority > self.config.quiet_allow_priority
                 and not item.override_quiet):
-            self._dropped["quiet"] += 1
-            return EnqueueResult(False, REASON_DROPPED_QUIET, None, len(self._q))
+            return self._reject("quiet", REASON_DROPPED_QUIET, item)
 
         # 过载暂停期间：新来的非 P1 负载直接挡掉（P1 照收，暂停期间当场能播——见 dequeue）
         if self._pause_reason == "overload" and self._is_paused(now) and item.priority != PRIORITY_ALERT:
-            self._dropped["paused"] += 1
-            return EnqueueResult(False, REASON_DROPPED_PAUSED, None, len(self._q))
+            return self._reject("paused", REASON_DROPPED_PAUSED, item)
 
         # 熔断冷却期间：丢弃非 P1
         if self._cooldown_active(now) and item.priority != PRIORITY_ALERT:
-            self._dropped["cooldown"] += 1
-            return EnqueueResult(False, REASON_DROPPED_COOLDOWN, None, len(self._q))
+            return self._reject("cooldown", REASON_DROPPED_COOLDOWN, item)
 
         # P1：强制插队 + 清除冷却（冷却倒计时 + 触发滑窗一并清零，避免告警后立刻再熔断）
         if item.priority == PRIORITY_ALERT:
@@ -414,7 +436,8 @@ class TTSQueue:
 
         self._note_trigger(now, "enqueue")
         return EnqueueResult(
-            True, REASON_REPLACED if replaced else REASON_QUEUED, item, len(self._q), replaced
+            True, REASON_REPLACED if replaced else REASON_QUEUED, item, len(self._q), replaced,
+            item.duration_ms,
         )
 
     # ── 出队 ──────────────────────────────────────────────────────
