@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections import defaultdict
 
@@ -22,6 +23,25 @@ logger = get_logger("butler.tts.queue")
 MAX_QUEUE_PER_DEVICE = 5
 DEFAULT_PLAY_GAP_S = 2.0  # 播完一条后等 2s 再播下一条
 
+# ── 2026-12-29 同设备独占 TTS 通道（W88）──────────────────────────────
+#: 可配置开关：默认开。=0 时退回旧的「固定 sleep(gap)」行为（便于回退）。
+PER_DEVICE_SERIAL_ENV = "BUTLER_TTS_PER_DEVICE_SERIAL"
+#: 轮询「这一条播完了没」的间隔（秒）。
+PLAYBACK_WAIT_POLL_S = 0.2
+#: 等待上界余量（秒）：est_sec + 该余量仍未见结束 → 放行（⛔ 死等卡队列）。
+PLAYBACK_WAIT_MARGIN_S = 5.0
+#: 位置判据 ε（毫秒）：pos >= dur − ε ⇒ 视为播完（与 stop watch 同口径）。
+PLAYBACK_END_EPS_MS = 200
+#: 一直没观测到「在播」时的早退上界（秒）：设备可能根本没起播，⛔ 白等 est 全程。
+PLAYBACK_NO_SEEN_MAX_S = 6.0
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
 
 class PlaybackQueue:
     """Per-device 串行播放队列。"""
@@ -29,6 +49,8 @@ class PlaybackQueue:
     def __init__(self, ha_client=None, play_gap_s: float = DEFAULT_PLAY_GAP_S):
         self._ha = ha_client
         self._gap = play_gap_s
+        # 同设备独占通道开关（2026-12-29 W88）：默认开；=0 退回旧的固定 gap 行为。
+        self._per_device_serial = _env_flag(PER_DEVICE_SERIAL_ENV, True)
         self._queues: dict[str, asyncio.Queue] = {}
         self._workers: dict[str, asyncio.Task] = {}
         # 格14（R1）：原名 _lock。它守的是「这台设备的队列＋消费 task 只建一次」
@@ -89,6 +111,7 @@ class PlaybackQueue:
             logger.warning("playback skipped: HA not ready, device=%s", device_id)
             return
         t0 = time.monotonic()
+        est_sec = max(5, len(getattr(result, 'text', '') or '') * 0.3 + 2)
         try:
             method = await self._ha.resolve_play_method(device_id)
             rj = await self._ha.play_xiaomi_url_once(device_id, url, method=method)
@@ -100,14 +123,49 @@ class PlaybackQueue:
                 logger.warning("play xiaomi returned non-zero: %s", rj)
             # music 模式播完自动停，防止单曲循环
             if ok and method == 'music' and hasattr(self._ha, 'schedule_xiaomi_stop'):
-                # 估算播报时长：约 0.3s/字 + 缓冲
-                est_sec = max(5, len(getattr(result, 'text', '') or '') * 0.3 + 2)
                 self._ha.schedule_xiaomi_stop(device_id, est_sec)
         except Exception as e:
             logger.warning("play failed on %s: %s", device_id, e)
             raise
-        # 播放间隔：让音箱真正播完再放第二条
+        # 2026-12-29 W88 同设备独占通道：⛔ 旧行为固定 sleep(2s) ⇒ 长文本没播完就被下一条
+        # play_xiaomi_url_once(music, REPLACE_ALL) 顶掉（现场：111 字谚语只播 0.8s）。
+        # 现在等云端进度确认「这一条真的播完」才把 worker 让给同设备的下一条。
+        if self._per_device_serial:
+            await self._wait_playback_done(device_id, est_sec)
+        # 播完后的固定间隔（保留原 2s 缓冲）
         await asyncio.sleep(self._gap)
+
+    async def _wait_playback_done(self, device_id: str, est_sec: float) -> None:
+        """等该设备这条播完（轮询 xiaomi 云端播放进度，2026-12-29 W88）。
+
+        判据（与 stop watch 同口径）：见过 `status==1` 之后 `status!=1` 即播完；
+        或 `pos >= dur − 200ms`。上界 `est_sec + PLAYBACK_WAIT_MARGIN_S`，超了放行（⛔ 死等）。
+        `xiaomi_play_progress` 不可用（老 HAClient/桩）⇒ 直接返回（退回旧行为）。
+        """
+        probe = getattr(self._ha, "xiaomi_play_progress", None)
+        if not callable(probe):
+            return
+        started = time.monotonic()
+        deadline = started + est_sec + PLAYBACK_WAIT_MARGIN_S
+        seen_playing = False
+        while time.monotonic() < deadline:
+            await asyncio.sleep(PLAYBACK_WAIT_POLL_S)
+            try:
+                pos, dur, status = await probe(device_id)
+            except Exception as e:
+                logger.warning("playback wait probe failed: %s", e)
+                continue
+            if status == 1:
+                seen_playing = True
+                if dur and pos is not None and pos >= dur - PLAYBACK_END_EPS_MS:
+                    break
+                continue
+            if seen_playing:
+                break
+            if not seen_playing and time.monotonic() - started > min(est_sec, PLAYBACK_NO_SEEN_MAX_S):
+                break
+        logger.info("playback serial wait done: device=%s waited=%.1fs seen_playing=%s",
+                    device_id, time.monotonic() - started, seen_playing)
 
     async def enqueue(self, device_id: str, result: TTSResult, trace_id: str = "") -> bool:
         """把一条合成好的音频排入设备播放队列。
