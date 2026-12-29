@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from butler.logging_setup import get_logger
@@ -73,6 +74,8 @@ class TTSManagerSpeaker:
         ``TTSManager.speak`` 并声明 ``via="queue"``——``TTSItem.trace_id`` 从入队（tts/helper.py）
         到播报之间此前全仓 0 个读取点，投出去的一句话追不回是哪次唤醒／哪条问询播的。
         """
+        if (getattr(item, "engine", "") or "") == "xiaomi":
+            return await self._speak_xiaomi_native(item)
         device_id = item.device_id
 
         # 2026-12-12 AF-847：定向播报（登记表内部 id／HA entity_id）→ 设备 → ubus id。
@@ -172,12 +175,74 @@ class TTSManagerSpeaker:
                 logger.warning("TTSQueue room fanout enqueue failed uid=%s: %s", uid, e)
         return ok_any
 
+    def _notify_entities(self, room: str) -> list:
+        """room → 该房间 enabled xiaomi 的 ha_entity（小爱原生 TTS，notify_message 用）。"""
+        reg = self._registry()
+        canonical = room
+        if reg is not None:
+            if hasattr(reg, "_canonical_room"):
+                canonical = reg._canonical_room(room) or room
+            out = [dev.ha_entity for dev in reg.all()
+                   if (dev.enabled and dev.type == "xiaomi" and dev.room == canonical
+                       and dev.ha_entity)]
+            if out:
+                return out
+        return []
+
+    async def _xiaomi_notify_entities(self, item: TTSItem) -> list:
+        """engine=xiaomi 的目标 ha_entity 列表（device_ref > room > device_id 反查）。"""
+        reg = self._registry()
+        if item.device_ref:
+            from butler.devices import find_device_by_ref
+            dev, _code = find_device_by_ref(reg, item.device_ref) if reg is not None else (None, 0)
+            if dev is not None and dev.enabled and dev.ha_entity:
+                return [dev.ha_entity]
+            return []
+        if item.room:
+            return self._notify_entities(item.room)
+        if item.device_id and reg is not None and self.manager.ha is not None:
+            for dev in reg.all():
+                if not (dev.enabled and dev.type == "xiaomi" and dev.ha_player_entity):
+                    continue
+                try:
+                    uid = await self.manager.ha.get_xiaoai_id(dev.ha_player_entity)
+                except Exception:
+                    uid = None
+                if uid == item.device_id and dev.ha_entity:
+                    return [dev.ha_entity]
+        return []
+
+    async def _speak_xiaomi_native(self, item: TTSItem) -> bool:
+        """engine=xiaomi：小爱原生 TTS 即时播报（notify_message），⛔ 不走合成/播放队列。"""
+        ha = getattr(self.manager, "ha", None)
+        ents = await self._xiaomi_notify_entities(item)
+        if ha is None or not ents:
+            logger.warning("XIAOMI_TTS_UNRESOLVED trace=%s room=%s device=%s",
+                           item.trace_id or "-", item.room or "-", item.device_id or "-")
+            return False
+        logger.info("TTS_SPEAK via=queue trace=%s len=%d voice=- backend=xiaomi device=%s",
+                    item.trace_id or "-", len(item.text or ""), ",".join(ents))
+        logger.info("TTS_ENGINE via=queue trace=%s engine=xiaomi device=%s",
+                    item.trace_id or "-", ",".join(ents))
+        any_ok = False
+        for ent in ents:
+            try:
+                r = await ha.notify_message(item.text, ent)
+                any_ok = any_ok or (r == "ok")
+            except Exception as e:
+                logger.warning("xiaomi native tts failed entity=%s: %s", ent, e)
+        return any_ok
+
     async def wait_playback_done(self, item: TTSItem) -> None:
         """2026-12-29 v2 第二批 房间锁：等本条在设备播放队列里真播完，才把房间锁放掉。
 
         数据来源：PlaybackQueue.wait_idle(uid)（queue 为空且不在 _play_one 中才算完）。
         没有这个口（测试桩）就什么都不等，退回旧行为。
         """
+        if getattr(item, "engine", "") == "xiaomi":
+            # 小爱原生 TTS 没有进度口：按估时持锁（同 room 不插播），与 NR 的估时口径一致。
+            await asyncio.sleep(max(0.0, (item.duration_ms or 0) / 1000.0))
+            return
         queue = getattr(self.manager, "queue", None)
         wait_idle = getattr(queue, "wait_idle", None)
         if wait_idle is None:

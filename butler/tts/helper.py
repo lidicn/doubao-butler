@@ -18,7 +18,8 @@ def _current_trace_id() -> str:
 
 def enqueue_tts(text: str, *, priority: int = 3, device_id: str | None = None,
                 device_ref: str = "", room: str = "", member: str = "",
-                override_quiet: bool = True, trace_id: str = "") -> bool:
+                override_quiet: bool = True, trace_id: str = "",
+                engine: str | None = None) -> bool:
     """往 TTS 队列塞一条消息。队列未初始化时 fallback 返回 False。
 
     `device_id`＝小爱云端 ubus id（播放腿直接吃）；`device_ref`＝登记表内部 id／HA entity_id，
@@ -32,7 +33,7 @@ def enqueue_tts(text: str, *, priority: int = 3, device_id: str | None = None,
     r = q.enqueue(text, priority=priority, device_id=device_id,
                   device_ref=device_ref,
                   room=room, member=member, override_quiet=override_quiet,
-                  trace_id=tid)
+                  trace_id=tid, engine=engine)
     if r.accepted:
         logger.info("TTS enqueued P%d trace=%s: %.30s", priority, tid, text)
     else:

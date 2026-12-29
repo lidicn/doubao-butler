@@ -89,6 +89,11 @@ REASON_DROPPED_COOLDOWN = "dropped_cooldown"
 REASON_DROPPED_PAUSED = "dropped_paused"
 # 2026-12-29 语音队列 v2：字数/估时硬闸
 REASON_DROPPED_TEXT_TOO_LONG = "dropped_text_too_long"
+# 2026-12-29 语音队列 v2 第四批：两条引擎路径
+ENGINE_NOWVOICE = "nowvoice"       # 默认：nowvoice 合成 + 缓存
+ENGINE_XIAOMI = "xiaomi"           # 小爱原生 TTS 即时（notify_message，不合成）
+ENGINE_CHOICES = (ENGINE_NOWVOICE, ENGINE_XIAOMI)
+REASON_DROPPED_BAD_ENGINE = "dropped_bad_engine"
 
 
 def _band(priority: int) -> int:
@@ -123,6 +128,7 @@ class TTSItem:
     member: str = ""
     backend: str | None = None
     speed: float | None = None
+    engine: str = ""                   # "" → config.default_engine（nowvoice）；"xiaomi" → 小爱原生 TTS 即时
     volume: int | None = None          # None → 按优先级自动
     whole_house: bool = False
     ttl_s: float | None = None         # None → config 默认；<=0 → 不过期
@@ -192,6 +198,8 @@ class TTSQueueConfig:
     text_max_est_ms: int = 30000
     # 2026-12-29 语音队列 v2 第二批：房间锁开关（同 area 同时只一条；不同 area 并行）
     room_lock_enabled: bool = True
+    # 2026-12-29 语音队列 v2 第四批：默认引擎（nowvoice 预生成；xiaomi=小爱原生即时）
+    default_engine: str = ENGINE_NOWVOICE
     # 音量
     volume_by_priority: dict[int, int] = field(
         default_factory=lambda: {1: 80, 2: 60, 3: 30, 4: 30, 5: 30}
@@ -359,6 +367,7 @@ class TTSQueue:
         member: str = "",
         backend: str | None = None,
         speed: float | None = None,
+        engine: str | None = None,
         volume: int | None = None,
         whole_house: bool = False,
         ttl_s: float | None = None,
@@ -372,6 +381,7 @@ class TTSQueue:
                 text=text, priority=priority, device_id=device_id, device_ref=device_ref,
                 room=room,
                 voice=voice, member=member, backend=backend, speed=speed,
+                engine=engine or "",
                 volume=volume, whole_house=whole_house, ttl_s=ttl_s,
                 override_quiet=override_quiet, dedupe_key=dedupe_key, job_id=job_id,
                 trace_id=trace_id,
@@ -399,6 +409,12 @@ class TTSQueue:
         if not item.job_id:
             self._seq += 1
             item.job_id = f"tts-{int(now)}-{self._seq}"
+
+        # 2026-12-29 v2 第四批：两条引擎路径（默认 nowvoice；engine="xiaomi" 走小爱原生即时）
+        eng = (item.engine or self.config.default_engine or ENGINE_NOWVOICE).strip().lower()
+        if eng not in ENGINE_CHOICES:
+            return self._reject("bad_engine", REASON_DROPPED_BAD_ENGINE, item)
+        item.engine = eng
 
         # 2026-12-29 v2 字数/估时硬闸（参数）：超限拒收并点名（⛔ 静默丢）
         if self.config.text_max_chars and len(item.text or "") > self.config.text_max_chars:

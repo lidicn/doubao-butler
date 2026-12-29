@@ -442,12 +442,34 @@ async def queue_enqueue(request):
     room = body.get("room", "")
     backend = body.get("backend")
     voice = body.get("voice")
+    engine = body.get("engine")
     # DB73b: override_quiet 由调用方显式声明，默认 False
     override_quiet = body_bool(body, "override_quiet", default=False)
     r = q.enqueue(text, priority=priority, device_id=device_id, room=room,
-                  backend=backend, voice=voice, override_quiet=override_quiet)
+                  backend=backend, voice=voice, engine=engine,
+                  override_quiet=override_quiet)
     return ok({"accepted": r.accepted, "reason": r.reason, "size": q.status()["size"],
                "est_ms": getattr(r, "est_ms", 0)})
+
+
+async def tts_prewarm(request):
+    """2026-12-29 v2 第四批：nowvoice 预生成预热（常用固定话术提前合成进缓存）。"""
+    g = guard(request)
+    if g:
+        return g
+    try:
+        body = await request.json()
+    except Exception:
+        return err("需要 JSON 请求体")
+    texts = body.get("texts") or []
+    if not isinstance(texts, list):
+        return err("texts 必须是数组")
+    tts = getattr(get_runtime(), "tts", None)
+    if tts is None:
+        return err("TTS 未就绪", 503)
+    res = await tts.prewarm([str(x) for x in texts][:50], backend=body.get("backend"))
+    return ok(res)
+
 
 def routes():
     return [
@@ -457,4 +479,5 @@ def routes():
         Route("/api/tts/engines", engines, methods=["GET"]),
         Route("/api/tts/queue/status", queue_status, methods=["GET"]),
         Route("/api/tts/queue/enqueue", queue_enqueue, methods=["POST"]),
+        Route("/api/tts/prewarm", tts_prewarm, methods=["POST"]),
     ]

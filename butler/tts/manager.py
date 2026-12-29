@@ -299,3 +299,25 @@ class TTSManager:
         except Exception as e:
             logger.warning("tts cleanup error: %s", e)
             return 0
+
+    async def prewarm(self, texts: list[str], *, backend: str | None = None) -> dict:
+        """nowvoice「预生成」预热：把常用话术提前合成进缓存（命中 0s）。
+
+        2026-12-29 v2 第四批：固定话术（早晚报模板/开关反馈/谚语池）走此口；
+        带参数句走 engine="xiaomi" 小爱即时（或参数已知时提前调用本口）。
+        """
+        backend = backend or self.s.tts_primary
+        ok = 0
+        failed = 0
+        for t in texts or []:
+            try:
+                res = await self.synthesize(str(t), backend=backend, allow_bark_fallback=False)
+                if res is not None:
+                    ok += 1
+                else:
+                    failed += 1
+            except Exception as e:
+                failed += 1
+                logger.warning("tts prewarm failed: %s", e)
+        logger.info("TTS_PREWARM requested=%d ok=%d failed=%d", len(texts or []), ok, failed)
+        return {"requested": len(texts or []), "ok": ok, "failed": failed}

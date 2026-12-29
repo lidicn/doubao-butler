@@ -264,6 +264,7 @@ class InboxGate:
             return True, "", {
                 "text": text, "source": source, "trace_id": trace,
                 "title": "", "priority": priority, "room": room, "device": device,
+                "engine": str(payload.get("engine", "") or "").strip()[:32],
                 "override_quiet": soft_flag(payload.get("override_quiet"), "override_quiet", default=False),
             }
         if channel == "notify":
@@ -385,7 +386,7 @@ class InboxGate:
                 room="" if target_id else note["room"],
                 device_ref=target_id,
                 member=note["source"], override_quiet=note["override_quiet"],
-                trace_id=note["trace_id"],
+                trace_id=note["trace_id"], engine=note.get("engine") or None,
             )
             if accepted:
                 today = self.budget_consume(note["source"])
