@@ -122,6 +122,7 @@ class TTSManagerSpeaker:
             # 唯一调用点 queue.py play_one 走 bool(...)，None 与 False 同值 ⇒ 行为不变。
             return False
 
+        item._resolved_device_ids = [device_id]      # 2026-12-29 v2 房间锁：等播完要等谁
         try:
             await self.manager.speak(
                 item.text,
@@ -161,6 +162,7 @@ class TTSManagerSpeaker:
                     item.backend or "-", ",".join(uids))
         logger.info("TTS_ENGINE via=queue trace=%s engine=%s device=%s",
                     item.trace_id or "-", getattr(res, "provider", "-") or "-", ",".join(uids))
+        item._resolved_device_ids = list(uids)      # 2026-12-29 v2 房间锁：等播完要等这一组
         ok_any = False
         for uid in uids:
             try:
@@ -169,6 +171,30 @@ class TTSManagerSpeaker:
             except Exception as e:
                 logger.warning("TTSQueue room fanout enqueue failed uid=%s: %s", uid, e)
         return ok_any
+
+    async def wait_playback_done(self, item: TTSItem) -> None:
+        """2026-12-29 v2 第二批 房间锁：等本条在设备播放队列里真播完，才把房间锁放掉。
+
+        数据来源：PlaybackQueue.wait_idle(uid)（queue 为空且不在 _play_one 中才算完）。
+        没有这个口（测试桩）就什么都不等，退回旧行为。
+        """
+        queue = getattr(self.manager, "queue", None)
+        wait_idle = getattr(queue, "wait_idle", None)
+        if wait_idle is None:
+            return
+        uids = list(getattr(item, "_resolved_device_ids", ()) or ())
+        if not uids:
+            return
+        timeout = max(10.0, (item.duration_ms or 0) / 1000.0 + 15.0)
+        for uid in uids:
+            try:
+                done = await wait_idle(uid, timeout=timeout)
+                if not done:
+                    logger.warning("TTS_ROOM_LOCK_WAIT_TIMEOUT uid=%s job=%s",
+                                   uid, item.job_id or "-")
+            except Exception as e:
+                logger.warning("wait_playback_done failed uid=%s: %s", uid, e)
+                return
 
     async def stop(self, device_id: str | None = None) -> None:
         """停止播放（HA 层面）。"""

@@ -56,6 +56,8 @@ class PlaybackQueue:
         # 格14（R1）：原名 _lock。它守的是「这台设备的队列＋消费 task 只建一次」
         # （_ensure_worker），不守播放顺序；守播放顺序的是 butler/tts/queue.py TTSQueue._play_lock。
         self._worker_lock = asyncio.Lock()
+        # 2026-12-29 v2 第二批：正在 _play_one 里的设备（wait_idle 的房间锁持锁判据）
+        self._active: set[str] = set()
 
     def set_ha(self, ha_client) -> None:
         """运行时注入 HA client（启动后才可用时调用）。"""
@@ -88,6 +90,7 @@ class PlaybackQueue:
         while True:
             try:
                 result, url, trace_id = await q.get()
+                self._active.add(device_id)
                 # 这条 task 的上下文是「第一条 enqueue」那一刻的快照，之后进来的条目各属各的调用方
                 token = current_trace_id.set(trace_id) if trace_id else None
                 try:
@@ -95,6 +98,7 @@ class PlaybackQueue:
                 except Exception as e:
                     logger.warning("playback error on %s: %s", device_id, e)
                 finally:
+                    self._active.discard(device_id)
                     q.task_done()
                     if token is not None:
                         current_trace_id.reset(token)
@@ -199,6 +203,20 @@ class PlaybackQueue:
     def queue_size(self, device_id: str) -> int:
         q = self._queues.get(device_id)
         return q.qsize() if q else 0
+
+    async def wait_idle(self, device_id: str, *, timeout: float | None = None,
+                        poll: float = 0.05) -> bool:
+        """等该设备队列彻底空（含正在播的那条）——2026-12-29 v2 第二批 房间锁持锁用。"""
+        import time as _time
+        start = _time.monotonic()
+        while True:
+            q = self._queues.get(device_id)
+            busy = device_id in self._active or (q is not None and q.qsize() > 0)
+            if not busy:
+                return True
+            if timeout is not None and _time.monotonic() - start >= timeout:
+                return False
+            await asyncio.sleep(poll)
 
     async def shutdown(self) -> None:
         """停止所有 worker。"""

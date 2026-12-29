@@ -190,6 +190,8 @@ class TTSQueueConfig:
     # 2026-12-29 语音队列 v2：字数/估时硬闸（0 = 关；参数，测试逐步调优）
     text_max_chars: int = 200
     text_max_est_ms: int = 30000
+    # 2026-12-29 语音队列 v2 第二批：房间锁开关（同 area 同时只一条；不同 area 并行）
+    room_lock_enabled: bool = True
     # 音量
     volume_by_priority: dict[int, int] = field(
         default_factory=lambda: {1: 80, 2: 60, 3: 30, 4: 30, 5: 30}
@@ -273,6 +275,9 @@ class TTSQueue:
         self._play_lock: asyncio.Lock | None = None
         self._bg: set[asyncio.Task] = set()
         self._seq = 0
+        # 2026-12-29 v2 第二批 房间锁：正在占的锁 key（room:/device:/device_ref:/ *）＋在跑的 task
+        self._busy_keys: set[str] = set()
+        self._inflight: set[asyncio.Task] = set()
 
         self._played = 0
         self._failed = 0
@@ -290,6 +295,32 @@ class TTSQueue:
         if self._play_lock is None:
             self._play_lock = asyncio.Lock()
         return self._play_lock
+
+    # ── 房间锁（2026-12-29 v2 第二批） ─────────────────────────────
+    def _lock_keys(self, item: TTSItem) -> tuple[str, ...]:
+        """这条要占的锁：room → room:<area>；device → device:<id>；无目标 → *（全局串行）。"""
+        if not self.config.room_lock_enabled:
+            return ()
+        keys: set[str] = set()
+        if item.room:
+            keys.add("room:" + str(item.room).strip())
+        if item.device_id:
+            keys.add("device:" + str(item.device_id))
+        if item.device_ref:
+            keys.add("device_ref:" + str(item.device_ref))
+        if not keys:
+            keys.add("*")
+        return tuple(sorted(keys))
+
+    def _blocked_by_lock(self, item: TTSItem) -> bool:
+        keys = set(self._lock_keys(item))
+        if not keys:
+            return False
+        if "*" in self._busy_keys:
+            return True
+        if "*" in keys:
+            return bool(self._busy_keys)
+        return bool(keys & self._busy_keys)
 
     def __len__(self) -> int:
         return len(self._q)
@@ -442,7 +473,11 @@ class TTSQueue:
 
     # ── 出队 ──────────────────────────────────────────────────────
     def dequeue(self) -> TTSItem | None:
-        """取出下一条该播的任务；顺序播放锁由 play_one/run 持有。"""
+        """取出下一条该播的任务；play_one 的全局顺序锁口沿用旧语义（不看房间锁）。"""
+        return self._pop_ready(respect_locks=False)
+
+    def _pop_ready(self, *, respect_locks: bool) -> TTSItem | None:
+        """取一条当前可播的：过静默/冷却/过载门；respect_locks 时跳过被房间锁挡住的条目。"""
         now = self._now()
         self._sweep(now)
         # 过载暂停只挡非 P1（裁定⑤-2「保 ALERT/critical」）；其它原因的暂停（手动）照旧全挡
@@ -452,11 +487,12 @@ class TTSQueue:
 
         cooldown = self._cooldown_active(now)
         quiet = self._quiet_active(now) and not self.config.quiet_override
-        while self._q:
-            item = self._q[0]
+        i = 0
+        while i < len(self._q):
+            item = self._q[i]
             # 出队侧再判一次静默（避免 22:59 入队、23:01 播放）
             if quiet and item.priority > self.config.quiet_allow_priority and not item.override_quiet:
-                self._q.popleft()
+                del self._q[i]
                 self._dropped["quiet"] += 1
                 continue
             if cooldown and item.priority != PRIORITY_ALERT:
@@ -464,7 +500,10 @@ class TTSQueue:
             if overload_pause and item.priority != PRIORITY_ALERT:
                 # 队里有 P1 它必在队头（插入规则保证分带单调）⇒ 队头不是 P1 就是真没有
                 return None                  # 过载暂停期间非 P1 继续等（消息保留，⛔ 丢 ⛔ 吞）
-            self._q.popleft()
+            if respect_locks and self._blocked_by_lock(item):
+                i += 1                        # 同房/同设备正在播：看下一条（跨房照跑）
+                continue
+            del self._q[i]
             self._note_trigger(now, "playback")
             return item
         return None
@@ -492,6 +531,42 @@ class TTSQueue:
                 logger.warning("TTSQueue 播放返回失败 job=%s", item.job_id)
             return ok
 
+    def _spawn_ready(self, item: TTSItem) -> None:
+        """给一条就绪条目占锁并起 task——不同 key 的条目可并行跑。"""
+        keys = self._lock_keys(item)
+        self._busy_keys.update(keys)
+        task = asyncio.create_task(self._run_item(item, keys))
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+
+    async def _run_item(self, item: TTSItem, keys: tuple[str, ...]) -> None:
+        """run() 的并发腿：speak → 等本条真播完（房间锁持到播完）→ 放锁。"""
+        try:
+            if self.speaker is None:
+                logger.warning("TTSQueue.play_one: 未绑定 speaker")
+                return
+            try:
+                ok = bool(await self.speaker.speak(item))
+            except Exception as e:
+                self._failed += 1
+                logger.warning("TTSQueue 播放失败 job=%s: %s", item.job_id, e)
+                return
+            if ok:
+                self._played += 1
+                waiter = getattr(self.speaker, "wait_playback_done", None)
+                if callable(waiter):
+                    try:
+                        await waiter(item)
+                    except Exception as e:      # fail-open：等播完失败不拖死队列
+                        logger.warning("TTSQueue 等播完失败 job=%s: %s", item.job_id, e)
+            else:
+                self._failed += 1
+                logger.warning("TTSQueue 播放返回失败 job=%s", item.job_id)
+        finally:
+            for k in keys:
+                self._busy_keys.discard(k)
+            self._wake_now()
+
     def _wake_now(self) -> None:
         """叫醒入睡的 worker。worker 还没起（或已退）⇒ 空操作：run() 头一圈必查一次，⛔ 丢唤醒。"""
         if self._wake is not None:
@@ -518,7 +593,11 @@ class TTSQueue:
 
     async def run(self, *, idle_sleep: float = 0.05, idle_max_sleep: float = 30.0,
                   blocked_poll: float = 1.0) -> None:
-        """顺序播放循环。批40 前是无消息每 50ms 醒一次（10-02 稳定性报告 P2-2）⇒ 改为入睡+唤醒。
+        """播放循环：按房间锁并发起 task（同 area 串行、跨 area 并行）。
+
+        2026-12-29 v2 第二批：原 `if await self.play_one()` 的单条串行改走
+        `_pop_ready(respect_locks=True)` + `_spawn_ready`——同 room/同 device 的 key 在
+        `_busy_keys` 里互斥，别的房间照跑。条目播完（speaker.wait_playback_done）才放锁。
 
         ⛔ 照报告说的换成 `await self._q.get()`：dequeue() 里带着分带插队、夜间静默丢弃、
         冷却/过载门和 TTL 清扫，裸 get() 会把这四道判定全绕过。
@@ -527,8 +606,10 @@ class TTSQueue:
         self._wake = wake
         try:
             while not self._closed:
-                if await self.play_one():
-                    continue                       # 连播：一次唤醒要把队列排空，⛔ 醒一次只播一条
+                item = None if self.speaker is None else self._pop_ready(respect_locks=True)
+                if item is not None:
+                    self._spawn_ready(item)
+                    continue                       # 连播：把能起的都起掉
                 wake.clear()                       # 先清再算边界：这中间入队的 set() 一定留得住
                 sec = self._park_seconds(idle_sleep=idle_sleep, idle_max_sleep=idle_max_sleep,
                                          blocked_poll=blocked_poll)
@@ -565,6 +646,8 @@ class TTSQueue:
         for task in list(self._bg):
             task.cancel()
         self._bg.clear()
+        for task in list(self._inflight):
+            task.cancel()
 
     # ── 状态 / 控制 ───────────────────────────────────────────────
     def pause(self, reason: str = "manual", duration_s: float | None = None) -> None:
@@ -605,6 +688,8 @@ class TTSQueue:
             "replaced": self._replaced,
             "dropped": dict(self._dropped),
             "closed": self._closed,
+            "busy_keys": sorted(self._busy_keys),
+            "inflight": len(self._inflight),
             "next": None if nxt is None else {
                 "job_id": nxt.job_id,
                 "priority": nxt.priority,
