@@ -443,10 +443,14 @@ async def queue_enqueue(request):
     backend = body.get("backend")
     voice = body.get("voice")
     engine = body.get("engine")
+    trace_id = body.get("trace_id", "") or ""
+    source = body.get("source", "") or ""
+    device_ref = body.get("device", "") or ""
     # DB73b: override_quiet 由调用方显式声明，默认 False
     override_quiet = body_bool(body, "override_quiet", default=False)
-    r = q.enqueue(text, priority=priority, device_id=device_id, room=room,
+    r = q.enqueue(text, priority=priority, device_id=device_id, device_ref=device_ref, room=room,
                   backend=backend, voice=voice, engine=engine,
+                  trace_id=trace_id, source=source,
                   override_quiet=override_quiet)
     return ok({"accepted": r.accepted, "reason": r.reason, "size": q.status()["size"],
                "est_ms": getattr(r, "est_ms", 0)})
