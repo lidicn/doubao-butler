@@ -43,6 +43,7 @@ class Device:
     channel: str = ""            # 预留：左右声道（部分小爱支持）
     voice_override: str = ""      # 可选：该设备覆盖角色音色
     enabled: bool = True
+    tts_room_primary: bool = False  # 2026-12-31 出资人：同 room 多台时 room 扇出只取该台（缺省 false=照旧全扇）
     # ---- Phase 6：双通道发声 + 任意小爱登记 ----
     play_mode: str = "notify_text"   # "notify_text"(小爱自带TTS, 无循环) | "tts_speak"(edge-tts url, 角色音色)
     ha_tts_entity: str = ""          # tts_speak 模式：HA 的 tts.* 实体（如 tts.edgetts_zh_cn_xiaoxiaoneural）
@@ -61,6 +62,7 @@ class Device:
             "area_id": self.area_id,
             "ha_entity": self.ha_entity, "mqtt": self.mqtt, "channel": self.channel,
             "voice_override": self.voice_override, "enabled": self.enabled,
+            "tts_room_primary": self.tts_room_primary,
             "play_mode": self.play_mode, "ha_tts_entity": self.ha_tts_entity,
             "ha_player_entity": self.ha_player_entity, "ha_sensor": self.ha_sensor,
             "xiaomi_play": self.xiaomi_play,
@@ -76,6 +78,7 @@ class Device:
             mqtt=str(d.get("mqtt", "")), channel=str(d.get("channel", "")),
             voice_override=str(d.get("voice_override", "")),
             enabled=soft_flag(d.get("enabled"), "enabled", default=True),
+            tts_room_primary=soft_flag(d.get("tts_room_primary"), "tts_room_primary", default=False),
             play_mode=str(d.get("play_mode", "notify_text")),
             ha_tts_entity=str(d.get("ha_tts_entity", "")),
             ha_player_entity=str(d.get("ha_player_entity", "")),

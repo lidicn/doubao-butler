@@ -50,11 +50,15 @@ class TTSManagerSpeaker:
         if reg is not None:
             if hasattr(reg, "_canonical_room"):
                 canonical = reg._canonical_room(room) or room
-            out = [dev.ha_player_entity for dev in reg.all()
-                   if (dev.enabled and dev.type == "xiaomi" and dev.room == canonical
-                       and dev.ha_player_entity)]
-            if out:
-                return out
+            devs = [dev for dev in reg.all()
+                    if (dev.enabled and dev.type == "xiaomi" and dev.room == canonical
+                        and dev.ha_player_entity)]
+            if devs:
+                # 2026-12-31 出资人「客厅只用右」：登记表里标了 tts_room_primary 的，同 room 只取它
+                prim = [d for d in devs if getattr(d, "tts_room_primary", False)]
+                if prim:
+                    devs = prim
+                return [dev.ha_player_entity for dev in devs]
         ent = ROOM_TO_PLAYER_ENTITY.get(canonical, "")
         return [ent] if ent else []
 
